@@ -17,6 +17,10 @@ export abstract class GitWorktreeReadPort {
   /** The paths that differ between two commits (`to` defaults to HEAD). */
   abstract diffNames(worktreePath: string, from: string, to?: string): Promise<readonly string[]>;
   abstract worktreePathOf(executionId: string): string;
+  /** A digest of the `.git` file, the gitdir, the common config and the hooks: what steers a git command here. */
+  abstract metadataDigest(worktreePath: string): Promise<string>;
+  /** The files git ignores, each with a signature: `git status` shows none of their changes. */
+  abstract ignoredSignature(worktreePath: string): Promise<Readonly<Record<string, string>>>;
 }
 
 /** Changing worktrees: each call is safe to repeat (it ends in the same state). */
@@ -40,6 +44,6 @@ export abstract class GitWorktreeWritePort {
   /** The diff of everything changed since `head`, new files included (they are marked intent-to-add in this worktree's index). */
   abstract preparePatch(worktreePath: string, head: string): Promise<string>;
 
-  /** Puts the worktree back to `head`, tracked and untracked files alike (ignored files stay). */
+  /** Puts the worktree back to `head`: tracked, untracked and ignored files alike. */
   abstract revert(worktreePath: string, head: string): Promise<void>;
 }

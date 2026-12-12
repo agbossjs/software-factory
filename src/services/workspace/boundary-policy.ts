@@ -10,6 +10,8 @@ export const PROTECTED_GLOBS: readonly string[] = [
   "**/eval/approvals.jsonl",
   ".git/**",
   ".git",
+  "**/.git/**",
+  "**/.git",
   ".github/**",
 ];
 
@@ -40,7 +42,10 @@ export function violationOf(
   policy: BoundaryPolicy,
 ): "protected" | "outside" | undefined {
   // protected names match without case: a case-insensitive file system makes `Gates.YAML` the same file
-  const workflowOpened = policy.allowCiWorkflowEdits && matchesAny(path, [CI_WORKFLOW_GLOB], true);
+  const workflowOpened =
+    policy.allowCiWorkflowEdits &&
+    policy.subPath === "." &&
+    matchesAny(path, [CI_WORKFLOW_GLOB], true);
   if (!workflowOpened && matchesAny(path, PROTECTED_GLOBS, true)) return "protected";
   return matchesAny(path, effectiveAllowedGlobs(policy)) ? undefined : "outside";
 }

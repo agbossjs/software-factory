@@ -8,6 +8,7 @@ import {
   type WorktreeHandle,
 } from "./git-worktree.ports.js";
 import { parsePorcelainZ, parseWorktreeList, type ChangedPath } from "./porcelain.js";
+import { gitMetadataDigest, signatureOf } from "./git-integrity.js";
 import { runGit } from "./run-git.js";
 import { branchOf, worktreePathOf } from "./worktree-path.js";
 
@@ -51,6 +52,24 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
   async status(worktreePath: string): Promise<readonly ChangedPath[]> {
     return parsePorcelainZ(
       await runGit(worktreePath, ["status", "--porcelain", "-z", "--untracked-files=all"]),
+    );
+  }
+
+  metadataDigest(worktreePath: string): Promise<string> {
+    return gitMetadataDigest(worktreePath);
+  }
+
+  async ignoredSignature(worktreePath: string): Promise<Readonly<Record<string, string>>> {
+    const out = await runGit(worktreePath, [
+      "ls-files",
+      "--others",
+      "--ignored",
+      "--exclude-standard",
+      "-z",
+    ]);
+    return signatureOf(
+      worktreePath,
+      out.split("\0").filter((name) => name !== ""),
     );
   }
 
@@ -109,6 +128,6 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
 
   async revert(worktreePath: string, head: string): Promise<void> {
     await runGit(worktreePath, ["reset", "--hard", head]);
-    await runGit(worktreePath, ["clean", "-fd"]);
+    await runGit(worktreePath, ["clean", "-fdx"]);
   }
 }

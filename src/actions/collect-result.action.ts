@@ -16,6 +16,9 @@ import { AgbossCliReadPort } from "../services/agboss-cli/agboss-cli.ports.js";
 import { GitWorktreeReadPort, GitWorktreeWritePort } from "../services/git/git-worktree.ports.js";
 import { HeavySlotService } from "../services/heavy-slot/heavy-slot.service.js";
 import { join } from "node:path";
+import { BoundaryViolationError } from "../errors/factory-errors.js";
+import { violations } from "../services/workspace/boundary-policy.js";
+import { policyOf } from "../tools/execution-workspace.js";
 
 const MAX_PATCH_CHARS = 200_000;
 
@@ -62,9 +65,12 @@ export class CollectResultAction implements ActionHandler<CollectResultAction> {
     const { worktreePath, headSha } = input.worktree;
     const report = input.session?.report ?? input.report;
     if (report === undefined) throw new Error("a coding node ended without an exit report");
-    const changed = [
-      ...new Set((await this.gitReads.status(worktreePath)).map((entry) => entry.path)),
-    ].sort();
+    const status = (await this.gitReads.status(worktreePath)).map((entry) => entry.path);
+    const committed = await this.gitReads.diffNames(worktreePath, headSha);
+    const changed = [...new Set([...status, ...committed])].sort();
+    // whatever ran in the worktree since the node ended is not trusted: the boundary is checked again here
+    const outside = violations(changed, policyOf(this.context));
+    if (outside.length > 0) throw new BoundaryViolationError(outside);
     const patch = (await this.gitWrites.preparePatch(worktreePath, headSha)).slice(
       0,
       MAX_PATCH_CHARS,

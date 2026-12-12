@@ -1,5 +1,6 @@
 import { isAbsolute, relative, resolve } from "node:path";
 import { DirtyWorktreeError } from "../../errors/factory-errors.js";
+import { changedBetween } from "../git/git-integrity.js";
 import type { GitWorktreeReadPort, GitWorktreeWritePort } from "../git/git-worktree.ports.js";
 import { violations, type BoundaryPolicy } from "../workspace/boundary-policy.js";
 
@@ -7,6 +8,8 @@ import { violations, type BoundaryPolicy } from "../workspace/boundary-policy.js
 export interface WorkspaceSnapshot {
   readonly worktreePath: string;
   readonly head: string;
+  readonly metadata: string;
+  readonly ignored: Readonly<Record<string, string>>;
 }
 
 export interface BoundaryInspection {
@@ -14,6 +17,8 @@ export interface BoundaryInspection {
   readonly changed: readonly string[];
   /** The ones it may not have changed. */
   readonly violations: readonly string[];
+  /** The `.git` file, the gitdir, the config or the hooks changed: no git command may run here any more. */
+  readonly tampered: boolean;
 }
 
 /**
@@ -33,14 +38,37 @@ export class WorkspaceBoundaryGuard {
   async snapshot(worktreePath: string): Promise<WorkspaceSnapshot> {
     const dirty = await this.reads.status(worktreePath);
     if (dirty.length > 0) throw new DirtyWorktreeError(dirty.map((entry) => entry.path));
-    return { worktreePath, head: await this.reads.head(worktreePath) };
+    return {
+      worktreePath,
+      head: await this.reads.head(worktreePath),
+      metadata: await this.reads.metadataDigest(worktreePath),
+      ignored: await this.reads.ignoredSignature(worktreePath),
+    };
   }
 
+  /**
+   * What changed since the snapshot. The git metadata is checked first and alone: if it changed,
+   * nothing else is asked of git (a changed hook or config would run). Files git ignores are
+   * compared by signature, and an ignored change counts like any other.
+   */
   async inspect(snapshot: WorkspaceSnapshot): Promise<BoundaryInspection> {
+    if ((await this.reads.metadataDigest(snapshot.worktreePath)) !== snapshot.metadata) {
+      return {
+        changed: [".git"],
+        violations: [".git (the worktree's git metadata changed)"],
+        tampered: true,
+      };
+    }
     const status = await this.reads.status(snapshot.worktreePath);
     const committed = await this.reads.diffNames(snapshot.worktreePath, snapshot.head);
-    const changed = [...new Set([...status.map((entry) => entry.path), ...committed])].sort();
-    return { changed, violations: violations(changed, this.policy) };
+    const ignored = changedBetween(
+      snapshot.ignored,
+      await this.reads.ignoredSignature(snapshot.worktreePath),
+    );
+    const changed = [
+      ...new Set([...status.map((entry) => entry.path), ...committed, ...ignored]),
+    ].sort();
+    return { changed, violations: violations(changed, this.policy), tampered: false };
   }
 
   /** Puts the worktree back to the snapshot. */

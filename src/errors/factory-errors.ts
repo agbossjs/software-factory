@@ -100,6 +100,14 @@ export class SessionTerminatedError extends FactoryErrorBase {
   }
 }
 
+/** A process still holds the worktree after the session was killed, or the check that none does could not run. */
+export class ContainmentError extends FactoryErrorBase {
+  readonly code = "factory.containment";
+  constructor(readonly reason: string) {
+    super(`the session's worktree is not contained: ${reason}`);
+  }
+}
+
 /** The session ended without a valid `ExitReportDto`. */
 export class MalformedCliReportError extends FactoryErrorBase {
   readonly code = "factory.malformed-cli-report";
@@ -153,6 +161,7 @@ export const FactoryError = {
   EditNotApplicable: EditNotApplicableError,
   FileTooLarge: FileTooLargeError,
   CliSpawnFailed: CliSpawnFailedError,
+  Containment: ContainmentError,
   SessionTerminated: SessionTerminatedError,
   DirtyWorktree: DirtyWorktreeError,
   MalformedCliReport: MalformedCliReportError,

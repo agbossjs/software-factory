@@ -1,0 +1,11 @@
+{"type":"thread.started","thread_id":"t"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"ls","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls","status":"completed"}}
+{"type":"item.completed","item":{"id":"i2","type":"file_change","changes":[{"path":"src/a.ts","kind":"update"}]}}
+{"type":"item.started","item":{"id":"i3","type":"collab_tool_call","tool":"spawn"}}
+{"type":"item.completed","item":{"id":"i4","type":"agent_message","text":"working"}}
+{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"i5","type":"agent_message","text":"final words"}}
+{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":5}}

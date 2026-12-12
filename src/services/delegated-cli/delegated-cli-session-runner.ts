@@ -7,15 +7,21 @@ import {
   LogLevel,
   type InferEnv,
 } from "@agboss/core";
+import { ms } from "@agboss/core/units";
 import { DelegatedCliKind } from "../../config/factory-config.js";
 import type { ExitReportDto } from "../../dto/exit-report.dto.js";
 import type { SessionDigestDto, TerminatedReason } from "../../dto/session-digest.dto.js";
 import { factoryEnv } from "../../environments/factory.env.js";
-import { BoundaryViolationError, SessionTerminatedError } from "../../errors/factory-errors.js";
+import {
+  BoundaryViolationError,
+  ContainmentError,
+  SessionTerminatedError,
+} from "../../errors/factory-errors.js";
 import { AgbossCliReadPort } from "../agboss-cli/agboss-cli.ports.js";
 import { GitWorktreeReadPort, GitWorktreeWritePort } from "../git/git-worktree.ports.js";
 import { HeavySlotService } from "../heavy-slot/heavy-slot.service.js";
 import type { BoundaryPolicy } from "../workspace/boundary-policy.js";
+import { openHolders } from "../process/open-holders.js";
 import { launchOf } from "./cli-launch.js";
 import { extractExitReport } from "./exit-report.js";
 import { buildSessionPrompt } from "./prompt.js";
@@ -120,6 +126,7 @@ export class DelegatedCliSessionRunner {
       this.clock,
       request.signal,
     );
+    await this.#contain(request.worktreePath);
     const inspection = await guard.inspect(snapshot);
     const outside = writesOutside(request.worktreePath, outcome.meter.touched);
     const touched = [
@@ -141,7 +148,8 @@ export class DelegatedCliSessionRunner {
 
     const bad = [...inspection.violations, ...outside];
     if (bad.length > 0) {
-      await guard.revert(snapshot);
+      // tampered git metadata cannot be reverted with git: the worktree is lost and its undo removes it
+      if (!inspection.tampered) await guard.revert(snapshot);
       throw new BoundaryViolationError(bad, finish("boundary-violation"));
     }
     if (outcome.cancelled) {
@@ -164,6 +172,42 @@ export class DelegatedCliSessionRunner {
     const check = await this.slots.withSlot(request.signal, () =>
       this.agboss.checkJson(join(request.worktreePath, request.policy.subPath)),
     );
+    // the check ran the project's code, and a process the session left may still be writing: look again
+    await this.#contain(request.worktreePath);
+    const after = await guard.inspect(snapshot);
+    if (after.violations.length > 0) {
+      if (!after.tampered) await guard.revert(snapshot);
+      throw new BoundaryViolationError(after.violations, finish("boundary-violation"));
+    }
     return { digest, report, postCheck: { exitCode: check.exitCode, ok: check.exitCode === 0 } };
+  }
+
+  /**
+   * Killing the session's process group does not contain a child that left it (`setsid`, a
+   * daemon). Whatever still holds the worktree open or works in it is killed, and the worktree
+   * must then be free: otherwise, or when this cannot be checked at all, the run fails closed.
+   * A process that holds nothing right now is not found: this is a check, not a sandbox.
+   */
+  async #contain(worktreePath: string): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      let holders: readonly number[];
+      try {
+        holders = await openHolders(worktreePath, this.clock);
+      } catch (error) {
+        throw new ContainmentError(
+          `cannot tell whether a process still holds it (${error instanceof Error ? error.message : "lsof failed"})`,
+        );
+      }
+      if (holders.length === 0) return;
+      for (const pid of holders) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+      await this.clock.sleep(ms(200));
+    }
+    throw new ContainmentError("a process keeps holding it after being killed");
   }
 }

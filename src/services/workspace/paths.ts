@@ -31,7 +31,7 @@ export function jailedPath(subPath: string, requested: string): string {
   if (joined === ".." || joined.startsWith("../") || (base !== "" && !joined.startsWith(base))) {
     throw new PathOutsideJailError(requested);
   }
-  if (joined === "." || joined === ".git" || joined.startsWith(".git/")) {
+  if (joined === "." || joined.split("/").includes(".git")) {
     throw new PathOutsideJailError(requested);
   }
   return joined;

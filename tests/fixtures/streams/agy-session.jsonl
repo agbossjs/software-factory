@@ -1,0 +1,6 @@
+{"event":"init","tools":["run_command"]}
+{"event":"step_update","step":{"id":"s1","type":"tool_call","tool":"run_command"},"text_delta":""}
+{"event":"step_update","step":{"id":"s1","type":"tool_call","tool":"run_command"},"text_delta":""}
+{"event":"step_update","step":{"id":"s2","type":"model"},"text_delta":"thinking"}
+{"event":"step_update","step":{"id":"s3","type":"subagent"}}
+{"event":"result","response":"all done","usage":{"input_tokens":1200,"output_tokens":80}}
