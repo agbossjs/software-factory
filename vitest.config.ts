@@ -8,9 +8,9 @@ export default defineConfig({
     include: ["tests/**/*.test.ts"],
     // synthetic keys for the tests only; the application fails closed without its own
     env: {
-      PII_PSEUDONYM_KEY: "hello-agboss-offline-pseudonym-key",
-      OPENROUTER_API_KEY: "offline-test-openrouter-api-key",
-      PRICING_API_KEY: "offline-test-pricing-api-key",
+      PII_PSEUDONYM_KEY: "factory-offline-pseudonym-key",
+      AGBOSS_IDEMPOTENCY_SECRET: "factory-offline-idempotency-secret",
+      FACTORY_SQLITE_PATH: ":memory:",
     },
     testTimeout: 120_000,
   }),

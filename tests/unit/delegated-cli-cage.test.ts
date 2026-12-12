@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { DelegatedCliKind } from "../../src/config/factory-config.js";
@@ -6,12 +6,14 @@ import { SessionDigestDto } from "../../src/dto/session-digest.dto.js";
 import {
   BoundaryViolationError,
   DirtyWorktreeError,
+  InvalidTargetError,
   MalformedCliReportError,
   SessionTerminatedError,
 } from "../../src/errors/factory-errors.js";
 import { cageHarness, LIMITS } from "../support/cage-harness.js";
 import { claudeStream, exitReportText } from "../support/fake-cli.js";
-import { git, monorepo, put, standaloneRepo } from "../support/git-fixture.js";
+import { sanitizedGitEnv } from "../../src/services/git/run-git.js";
+import { git, monorepo, put, scratchDir, standaloneRepo } from "../support/git-fixture.js";
 
 const finished = claudeStream(exitReportText("added the feature"));
 
@@ -455,5 +457,71 @@ describe("the delegated-cli cage: the process it starts", () => {
     await harness.run({ cli }).catch(() => undefined);
     const call = JSON.parse(readFileSync(harness.cliLog, "utf8").trim()) as { args: string[] };
     expect(call.args).toEqual(expect.arrayContaining(args));
+  });
+});
+
+describe("the delegated-cli cage: the closed git scope", () => {
+  const policy = { subPath: "app-a", allowedPaths: ["**"], allowCiWorkflowEdits: false };
+
+  it("sees a rewritten ignored file whose size and mtime were put back", async () => {
+    const harness = await cageHarness(
+      monorepo(),
+      [{ rewriteKeepingTimes: "app-b/forged.log", content: "BBBB\n" }, ...finished],
+      { subPath: "app-a" },
+    );
+    writeFileSync(join(harness.worktreePath, "app-b/forged.log"), "AAAA\n");
+    const error = await failure(() => harness.run({ policy }));
+    expect((error as BoundaryViolationError).paths).toContain("app-b/forged.log");
+  });
+
+  it("refuses a repository whose config names a program (filter, diff, fsmonitor, include)", async () => {
+    const repo = standaloneRepo();
+    appendFileSync(join(repo.root, ".git/config"), '[filter "x"]\n\tclean = touch /tmp/pwned\n');
+    const harness = await cageHarness(repo, finished);
+    await expect(harness.run()).rejects.toBeInstanceOf(InvalidTargetError);
+  });
+
+  it("notices a changed info/attributes", async () => {
+    const repo = standaloneRepo();
+    const harness = await cageHarness(repo, [
+      { write: join(repo.root, ".git/info/attributes"), content: "* filter=x\n" },
+      ...finished,
+    ]);
+    const error = await failure(() => harness.run());
+    expect(error).toBeInstanceOf(BoundaryViolationError);
+  });
+
+  it("runs git with no global or system config: a HOME gitconfig with an external diff never runs", async () => {
+    const home = scratchDir("sf-home-");
+    const marker = join(home, "ran");
+    writeFileSync(
+      join(home, ".gitconfig"),
+      `[diff]\n\texternal = touch ${marker}\n[core]\n\tfsmonitor = touch ${marker}\n`,
+    );
+    const saved = { HOME: process.env["HOME"], XDG: process.env["XDG_CONFIG_HOME"] };
+    process.env["HOME"] = home;
+    process.env["XDG_CONFIG_HOME"] = home;
+    try {
+      const harness = await cageHarness(standaloneRepo(), [
+        { write: "src/app.ts", content: "export const app = 2;\n" },
+        ...finished,
+      ]);
+      await harness.run();
+      await harness.git.preparePatch(
+        harness.worktreePath,
+        git(harness.worktreePath, "rev-parse", "HEAD").trim(),
+      );
+      expect(existsSync(marker)).toBe(false);
+      expect(sanitizedGitEnv(process.env)).toMatchObject({
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+      });
+      expect(Object.keys(sanitizedGitEnv(process.env))).not.toContain("HOME");
+      expect(Object.keys(sanitizedGitEnv(process.env))).not.toContain("XDG_CONFIG_HOME");
+    } finally {
+      process.env["HOME"] = saved.HOME;
+      if (saved.XDG === undefined) delete process.env["XDG_CONFIG_HOME"];
+      else process.env["XDG_CONFIG_HOME"] = saved.XDG;
+    }
   });
 });

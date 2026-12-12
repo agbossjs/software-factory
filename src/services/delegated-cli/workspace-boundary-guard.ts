@@ -1,5 +1,5 @@
 import { isAbsolute, relative, resolve } from "node:path";
-import { DirtyWorktreeError } from "../../errors/factory-errors.js";
+import { DirtyWorktreeError, InvalidTargetError } from "../../errors/factory-errors.js";
 import { changedBetween } from "../git/git-integrity.js";
 import type { GitWorktreeReadPort, GitWorktreeWritePort } from "../git/git-worktree.ports.js";
 import { violations, type BoundaryPolicy } from "../workspace/boundary-policy.js";
@@ -52,7 +52,14 @@ export class WorkspaceBoundaryGuard {
    * compared by signature, and an ignored change counts like any other.
    */
   async inspect(snapshot: WorkspaceSnapshot): Promise<BoundaryInspection> {
-    if ((await this.reads.metadataDigest(snapshot.worktreePath)) !== snapshot.metadata) {
+    // a config that now names a program is as much a change as any other: the digest refuses it
+    const digest = await this.reads
+      .metadataDigest(snapshot.worktreePath)
+      .catch((error: unknown) => {
+        if (error instanceof InvalidTargetError) return undefined;
+        throw error;
+      });
+    if (digest !== snapshot.metadata) {
       return {
         changed: [".git"],
         violations: [".git (the worktree's git metadata changed)"],

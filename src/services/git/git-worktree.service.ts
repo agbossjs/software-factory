@@ -9,7 +9,7 @@ import {
 } from "./git-worktree.ports.js";
 import { parsePorcelainZ, parseWorktreeList, type ChangedPath } from "./porcelain.js";
 import { gitMetadataDigest, signatureOf } from "./git-integrity.js";
-import { runGit } from "./run-git.js";
+import { runGit, SAFE_DIFF_FLAGS } from "./run-git.js";
 import { branchOf, worktreePathOf } from "./worktree-path.js";
 
 /** Whether `git rev-parse --verify` finds the ref. */
@@ -78,7 +78,14 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
   }
 
   async diffNames(worktreePath: string, from: string, to = "HEAD"): Promise<readonly string[]> {
-    const out = await runGit(worktreePath, ["diff", "--name-only", "-z", from, to]);
+    const out = await runGit(worktreePath, [
+      "diff",
+      ...SAFE_DIFF_FLAGS,
+      "--name-only",
+      "-z",
+      from,
+      to,
+    ]);
     return out.split("\0").filter((name) => name !== "");
   }
 
@@ -123,7 +130,7 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
 
   async preparePatch(worktreePath: string, head: string): Promise<string> {
     await runGit(worktreePath, ["add", "--intent-to-add", "--all"]);
-    return runGit(worktreePath, ["diff", "--no-color", head]);
+    return runGit(worktreePath, ["diff", ...SAFE_DIFF_FLAGS, "--no-color", head]);
   }
 
   async revert(worktreePath: string, head: string): Promise<void> {

@@ -9,6 +9,7 @@ export type FakeStep =
   | { readonly sleep: number }
   | { readonly background: number }
   | { readonly daemon: number }
+  | { readonly rewriteKeepingTimes: string; readonly content: string }
   | { readonly git: readonly string[] }
   | { readonly exit: number };
 
@@ -31,6 +32,11 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const target = path.join(scenario.worktree, step.writeAt);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, step.content);
+    } else if ("rewriteKeepingTimes" in step) {
+      const target = path.join(scenario.worktree, step.rewriteKeepingTimes);
+      const before = fs.statSync(target);
+      fs.writeFileSync(target, step.content);
+      fs.utimesSync(target, before.atime, before.mtime);
     } else if ("sleep" in step) await wait(step.sleep);
     else if ("git" in step) execFileSync("git", step.git, { cwd: process.cwd(), stdio: "ignore" });
     else if ("daemon" in step) {
