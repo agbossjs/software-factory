@@ -16,4 +16,5 @@
   ],
   "project": ["src/**/*.ts", "tests/**/*.ts"],
   "ignoreDependencies": ["zod"],
+  "ignoreBinaries": ["mkfifo"],
 }
