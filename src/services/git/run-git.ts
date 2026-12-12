@@ -41,6 +41,14 @@ export const SAFE_GIT_OPTIONS: readonly string[] = [
   "core.attributesFile=/dev/null",
   "-c",
   "diff.external=",
+  "-c",
+  "core.pager=cat",
+  "-c",
+  "core.askPass=",
+  "-c",
+  "core.sshCommand=",
+  "-c",
+  "credential.helper=",
 ];
 
 /** Flags of every `git diff` the factory runs: no external diff program, no textconv filter. */

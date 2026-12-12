@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import { lstat, readFile, readdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readFile, readdir } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { InvalidTargetError } from "../../errors/factory-errors.js";
+import { runGit } from "./run-git.js";
 
 const read = (path: string): Promise<string> => readFile(path, "utf8").catch(() => "<missing>");
 
@@ -21,19 +23,82 @@ async function hooksOf(commonDir: string): Promise<string> {
   return parts.join("\n");
 }
 
-/**
- * Config that makes git run a program or read more config: refused outright, so a repository that
- * has any is not worked in (fail closed) and no session can add it unnoticed (the digest).
- */
-const CODE_IN_CONFIG =
-  /^\s*\[\s*(filter|include|includeif|alias|credential|diff|merge|difftool|mergetool|gpg|sequence)\b|(fsmonitor|hookspath|sshcommand|external|textconv|pager|editor|attributesfile|askpass|program|cmd|command)\s*=/imu;
+/** Sections whose keys make git run a program or read more config: any key in one is refused. */
+const CODE_SECTIONS: ReadonlySet<string> = new Set([
+  "filter",
+  "include",
+  "includeif",
+  "alias",
+  "credential",
+  "diff",
+  "merge",
+  "difftool",
+  "mergetool",
+  "gpg",
+  "sequence",
+  "browser",
+  "web",
+  "man",
+  "instaweb",
+  "sendemail",
+  "trailer",
+]);
 
-function refuseCode(configs: readonly string[]): void {
-  const found = configs.find((text) => CODE_IN_CONFIG.test(text));
-  if (found !== undefined)
-    throw new InvalidTargetError(
-      "the repository's git config names a program or includes more config (filter, include, alias, diff, fsmonitor, hooksPath, …): refused",
-    );
+/** Variables that name a program or more config, whatever section they stand in. */
+const CODE_VARIABLES: ReadonlySet<string> = new Set([
+  "fsmonitor",
+  "hookspath",
+  "sshcommand",
+  "external",
+  "textconv",
+  "pager",
+  "editor",
+  "attributesfile",
+  "askpass",
+  "program",
+  "cmd",
+  "command",
+  "gitproxy",
+  "proxy",
+  "uploadpack",
+  "receivepack",
+  "helper",
+  "clean",
+  "smudge",
+  "process",
+  "driver",
+  "path",
+  "excludesfile",
+  "template",
+  "fsmonitorhookversion",
+]);
+
+/**
+ * Refuses a config file that, as GIT parses it (not as text looks), holds a key that runs a program
+ * or reads more config. The keys come from `git config --list --null --no-includes`: names are
+ * already lower-cased, sections and subsections split, whitespace, continuations and the legacy
+ * `[section.sub]` spelling resolved. A file git cannot parse is refused too.
+ */
+async function refuseCode(file: string): Promise<void> {
+  if ((await lstat(file).catch(() => undefined)) === undefined) return;
+  let listing: string;
+  try {
+    listing = await runGit("/", ["config", "--file", file, "--list", "--null", "--no-includes"]);
+  } catch {
+    throw new InvalidTargetError(`git cannot parse the config "${file}": refused`);
+  }
+  for (const entry of listing.split("\0")) {
+    if (entry === "") continue;
+    const name = (entry.split("\n", 1)[0] ?? "").toLowerCase();
+    const parts = name.split(".");
+    const section = parts[0] ?? "";
+    const variable = parts.at(-1) ?? "";
+    if (CODE_SECTIONS.has(section) || CODE_VARIABLES.has(variable)) {
+      throw new InvalidTargetError(
+        `the repository's git config sets "${name}", which runs a program or includes more config: refused`,
+      );
+    }
+  }
 }
 
 /**
@@ -46,10 +111,9 @@ export async function gitMetadataDigest(worktreePath: string): Promise<string> {
   const gitDir = await gitDirOf(worktreePath);
   const commonRef = (await read(join(gitDir, "commondir"))).trim();
   const commonDir = commonRef === "<missing>" ? gitDir : resolve(gitDir, commonRef);
-  const configs = await Promise.all(
-    [join(commonDir, "config"), join(gitDir, "config.worktree")].map(read),
-  );
-  refuseCode(configs);
+  const configFiles = [join(commonDir, "config"), join(gitDir, "config.worktree")];
+  for (const file of configFiles) await refuseCode(file);
+  const configs = await Promise.all(configFiles.map(read));
   const parts = [
     await read(join(worktreePath, ".git")).catch(() => "<directory>"),
     gitDir,
@@ -96,20 +160,39 @@ async function signatureOfOne(
   path: string,
 ): Promise<readonly [string, string]> {
   const full = join(worktreePath, path);
-  const stat = await lstat(full).catch(() => undefined);
-  if (stat === undefined) return [path, "gone"];
-  const content =
-    stat.isFile() && stat.size <= HASHED_BELOW
-      ? createHash("sha256")
-          .update(await readFile(full).catch(() => ""))
-          .digest("hex")
-      : "-";
-  return [
-    path,
-    [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino, stat.dev, stat.mode, content]
-      .map(String)
-      .join(":"),
-  ];
+  // opened once, without following a link and without blocking on a FIFO; everything below is read
+  // from this handle, so the file cannot be swapped between the check and the read
+  let handle;
+  try {
+    handle = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    if (code === "ENOENT") return [path, "gone"];
+    return [path, code === "ELOOP" || code === "EMLINK" ? "symlink" : `unreadable:${String(code)}`];
+  }
+  try {
+    const stat = await handle.stat();
+    let content = "-";
+    if (stat.isFile() && stat.size <= HASHED_BELOW) {
+      const buffer = Buffer.alloc(Math.min(stat.size, HASHED_BELOW));
+      let filled = 0;
+      while (filled < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      content = createHash("sha256").update(buffer.subarray(0, filled)).digest("hex");
+    }
+    const kind = stat.isFile() ? "file" : stat.isFIFO() ? "fifo" : "other";
+    return [
+      path,
+      [kind, stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino, stat.dev, stat.mode, content]
+        .map(String)
+        .join(":"),
+    ];
+  } finally {
+    await handle.close();
+  }
 }
 
 /** The paths added, changed or removed between two signatures. */
