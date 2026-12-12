@@ -1,0 +1,8 @@
+# The implementer of this profile is a delegated session, the agent below only runs when the
+# profile's implementer is changed to a controlled mode: its model then is the CLI's.
+workflows:
+  coding-task-workflow:
+    agents:
+      implementer-agent:
+        model: claude-cli/sonnet
+        modelProvider: claude-cli-model-provider

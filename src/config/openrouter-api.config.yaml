@@ -1,0 +1,6 @@
+workflows:
+  coding-task-workflow:
+    agents:
+      implementer-agent:
+        model: anthropic/claude-sonnet-5.5
+        modelProvider: openrouter-api-model-provider

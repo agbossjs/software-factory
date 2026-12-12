@@ -1,0 +1,4 @@
+# agy runs only as a delegated session (no tools-off flag): no controlled agent is routed to it.
+defaults:
+  models:
+    maxTokens: 8000

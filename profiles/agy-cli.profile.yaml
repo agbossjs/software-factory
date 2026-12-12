@@ -1,0 +1,54 @@
+# agy (Antigravity) on your own Google plan. agy has no flag that turns its own tools off, so
+# controlled-cli refuses it (agboss#1221): every role is a delegated session inside the cage.
+# Personal, local use only: read
+# https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/tos-privacy.md and set the
+# flag below to true yourself; the factory refuses to start while it is false.
+name: agy-cli
+acknowledgeVendorTermsRisk: false
+concurrency: serial-per-repo
+roles:
+  planner:
+    {
+      mode: delegated-cli,
+      delegatedCli: agy,
+      model: default,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  implementer:
+    {
+      mode: delegated-cli,
+      delegatedCli: agy,
+      model: default,
+      maxUsd: 5,
+      maxTokens: 400000,
+      timeoutSeconds: 3600,
+    }
+  testAuthor:
+    {
+      mode: delegated-cli,
+      delegatedCli: agy,
+      model: default,
+      maxUsd: 3,
+      maxTokens: 300000,
+      timeoutSeconds: 1800,
+    }
+  traceInvestigator:
+    {
+      mode: delegated-cli,
+      delegatedCli: agy,
+      model: default,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  acceptanceReviewer:
+    {
+      mode: delegated-cli,
+      delegatedCli: agy,
+      model: fast,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }

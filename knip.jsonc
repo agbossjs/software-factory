@@ -1,0 +1,19 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  // Unused files and dependencies fail the gate. Exports are not checked: the framework's modules export to each other and to tests.
+  "rules": {
+    "exports": "off",
+    "types": "off",
+    "nsExports": "off",
+    "nsTypes": "off",
+    "duplicates": "off",
+    "enumMembers": "off",
+  },
+  "entry": [
+    "src/software-factory.application.ts",
+    "src/config/*.config.yaml",
+    "tests/**/*.test.ts",
+  ],
+  "project": ["src/**/*.ts", "tests/**/*.ts"],
+  "ignoreDependencies": ["zod"],
+}

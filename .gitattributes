@@ -1,0 +1,2 @@
+# The committed agboss skills are checksummed by `agboss skills sync`: a CRLF checkout (`core.autocrlf` on Windows) would read as an edit.
+.agents/skills/agboss*/** text eol=lf

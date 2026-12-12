@@ -1,0 +1,48 @@
+# Codex CLI on your own ChatGPT plan (`codex exec` is documented for plan rate limits).
+# Personal, local use: read https://openai.com/policies/row-terms-of-use/ first.
+name: codex-cli
+acknowledgeVendorTermsRisk: false
+concurrency: serial-per-repo
+roles:
+  planner:
+    {
+      mode: controlled-cli,
+      model: codex-cli/default,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  implementer:
+    {
+      mode: delegated-cli,
+      delegatedCli: codex,
+      model: default,
+      maxUsd: 5,
+      maxTokens: 400000,
+      timeoutSeconds: 3600,
+    }
+  testAuthor:
+    {
+      mode: delegated-cli,
+      delegatedCli: codex,
+      model: default,
+      maxUsd: 3,
+      maxTokens: 300000,
+      timeoutSeconds: 1800,
+    }
+  traceInvestigator:
+    {
+      mode: controlled-cli,
+      model: codex-cli/default,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  acceptanceReviewer:
+    {
+      mode: controlled-cli,
+      model: codex-cli/default,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
