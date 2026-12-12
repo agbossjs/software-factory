@@ -1,0 +1,124 @@
+import { isAbsolute } from "node:path";
+import { DelegatedCliKind } from "../../config/factory-config.js";
+
+/** One process to run: executable, arguments, the prompt for stdin, the directory and the environment. */
+export interface CliLaunch {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly stdin: string;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+}
+
+export interface LaunchRequest {
+  readonly cli: DelegatedCliKind;
+  readonly model: string | undefined;
+  readonly prompt: string;
+  readonly cwd: string;
+  /** Overrides the executable by name (a test's fake CLI); default the CLI's own name. */
+  readonly binaries?: Partial<Record<DelegatedCliKind, string>>;
+}
+
+const COMMON = [
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "TMPDIR",
+  "TERM",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "SSL_CERT_FILE",
+  "NODE_EXTRA_CA_CERTS",
+] as const;
+
+/** Where each CLI keeps its own login: the variable names pass, the files are never read by us. */
+const CONFIG_DIRS: Readonly<Record<DelegatedCliKind, readonly string[]>> = {
+  [DelegatedCliKind.Claude]: ["CLAUDE_CONFIG_DIR"],
+  [DelegatedCliKind.Codex]: ["CODEX_HOME"],
+  [DelegatedCliKind.Agy]: ["AGY_CONFIG_DIR"],
+};
+
+/**
+ * The environment of a delegated session: an allowlist. No provider key and no secret of the
+ * factory reaches a vendor CLI (it finds its own saved login through `HOME`), and a relative
+ * `PATH` entry is dropped so a binary planted in the worktree cannot shadow a tool.
+ */
+export function sessionEnv(
+  source: NodeJS.ProcessEnv,
+  cli: DelegatedCliKind,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of [...COMMON, ...CONFIG_DIRS[cli]]) {
+    const value = source[key];
+    if (value !== undefined) env[key] = value;
+  }
+  env["PATH"] = (source["PATH"] ?? "")
+    .split(":")
+    .filter((entry) => entry !== "" && isAbsolute(entry))
+    .join(":");
+  env["CI"] = "1";
+  return env;
+}
+
+const modelArgs = (model: string | undefined, flag: string): readonly string[] =>
+  model === undefined || model === "" || model === "default" ? [] : [flag, model];
+
+/** The command line of one delegated session, with the prompt on stdin. */
+export function launchOf(request: LaunchRequest, source: NodeJS.ProcessEnv): CliLaunch {
+  const base = { stdin: request.prompt, cwd: request.cwd, env: sessionEnv(source, request.cli) };
+  const binary = request.binaries?.[request.cli] ?? request.cli;
+  switch (request.cli) {
+    case DelegatedCliKind.Claude:
+      return {
+        ...base,
+        command: binary,
+        args: [
+          "-p",
+          "--output-format",
+          "stream-json",
+          "--verbose",
+          "--permission-mode",
+          "acceptEdits",
+          "--disallowedTools",
+          "WebFetch,WebSearch",
+          "--no-session-persistence",
+          ...modelArgs(request.model, "--model"),
+        ],
+      };
+    case DelegatedCliKind.Codex:
+      return {
+        ...base,
+        command: binary,
+        args: [
+          "exec",
+          "--json",
+          "--sandbox",
+          "workspace-write",
+          "--skip-git-repo-check",
+          ...modelArgs(request.model, "--model"),
+          "-",
+        ],
+      };
+    case DelegatedCliKind.Agy:
+      return {
+        ...base,
+        command: binary,
+        args: [
+          "-p",
+          "--output-format",
+          "stream-json",
+          "--mode",
+          "accept-edits",
+          "--sandbox",
+          "--disable-slash-commands",
+          ...modelArgs(request.model, "--model"),
+        ],
+      };
+  }
+}

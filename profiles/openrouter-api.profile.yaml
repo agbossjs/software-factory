@@ -1,0 +1,44 @@
+# Many models behind one OpenRouter key (OPENROUTER_API_KEY); each call priced by OpenRouter.
+name: openrouter-api
+concurrency: serial-per-repo
+roles:
+  planner:
+    {
+      mode: controlled-api,
+      model: anthropic/claude-opus-5.5,
+      maxUsd: 3,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  implementer:
+    {
+      mode: controlled-api,
+      model: anthropic/claude-sonnet-5.5,
+      maxUsd: 5,
+      maxTokens: 400000,
+      timeoutSeconds: 3600,
+    }
+  testAuthor:
+    {
+      mode: controlled-api,
+      model: anthropic/claude-sonnet-5.5,
+      maxUsd: 3,
+      maxTokens: 300000,
+      timeoutSeconds: 1800,
+    }
+  traceInvestigator:
+    {
+      mode: controlled-api,
+      model: anthropic/claude-sonnet-5.5,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  acceptanceReviewer:
+    {
+      mode: controlled-api,
+      model: openai/gpt-5.5,
+      maxUsd: 3,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }

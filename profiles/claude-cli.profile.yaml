@@ -1,0 +1,50 @@
+# Claude Code on your own Claude plan. Personal, local use only: Anthropic's terms do not allow a
+# third-party product to route requests through plan credentials. Read
+# https://code.claude.com/docs/en/legal-and-compliance, then set the flag below to true yourself;
+# the factory refuses to start while it is false. Production and commercial use: anthropic-api.
+name: claude-cli
+acknowledgeVendorTermsRisk: false
+concurrency: serial-per-repo
+roles:
+  planner:
+    {
+      mode: controlled-cli,
+      model: claude-cli/opus,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  implementer:
+    {
+      mode: delegated-cli,
+      delegatedCli: claude,
+      model: sonnet,
+      maxUsd: 5,
+      maxTokens: 400000,
+      timeoutSeconds: 3600,
+    }
+  testAuthor:
+    {
+      mode: delegated-cli,
+      delegatedCli: claude,
+      model: sonnet,
+      maxUsd: 3,
+      maxTokens: 300000,
+      timeoutSeconds: 1800,
+    }
+  traceInvestigator:
+    {
+      mode: controlled-cli,
+      model: claude-cli/sonnet,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  acceptanceReviewer:
+    {
+      mode: controlled-cli,
+      model: claude-cli/opus,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }

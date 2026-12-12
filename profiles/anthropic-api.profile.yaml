@@ -1,0 +1,44 @@
+# Claude on Anthropic's metered API (ANTHROPIC_API_KEY). The default; fine for production.
+name: anthropic-api
+concurrency: serial-per-repo
+roles:
+  planner:
+    {
+      mode: controlled-api,
+      model: claude-opus-5-5,
+      maxUsd: 3,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  implementer:
+    {
+      mode: controlled-api,
+      model: claude-sonnet-5-5,
+      maxUsd: 5,
+      maxTokens: 400000,
+      timeoutSeconds: 3600,
+    }
+  testAuthor:
+    {
+      mode: controlled-api,
+      model: claude-sonnet-5-5,
+      maxUsd: 3,
+      maxTokens: 300000,
+      timeoutSeconds: 1800,
+    }
+  traceInvestigator:
+    {
+      mode: controlled-api,
+      model: claude-sonnet-5-5,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  acceptanceReviewer:
+    {
+      mode: controlled-api,
+      model: claude-opus-5-5,
+      maxUsd: 3,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }

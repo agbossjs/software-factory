@@ -1,0 +1,32 @@
+# Gemini on Google's metered API (GEMINI_API_KEY).
+name: gemini-api
+concurrency: serial-per-repo
+roles:
+  planner:
+    { mode: controlled-api, model: gemini-3-pro, maxUsd: 3, maxTokens: 200000, timeoutSeconds: 900 }
+  implementer:
+    {
+      mode: controlled-api,
+      model: gemini-3-flash,
+      maxUsd: 5,
+      maxTokens: 400000,
+      timeoutSeconds: 3600,
+    }
+  testAuthor:
+    {
+      mode: controlled-api,
+      model: gemini-3-flash,
+      maxUsd: 3,
+      maxTokens: 300000,
+      timeoutSeconds: 1800,
+    }
+  traceInvestigator:
+    {
+      mode: controlled-api,
+      model: gemini-3-flash,
+      maxUsd: 2,
+      maxTokens: 200000,
+      timeoutSeconds: 900,
+    }
+  acceptanceReviewer:
+    { mode: controlled-api, model: gemini-3-pro, maxUsd: 3, maxTokens: 200000, timeoutSeconds: 900 }

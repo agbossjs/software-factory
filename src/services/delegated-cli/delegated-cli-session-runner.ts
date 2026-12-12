@@ -1,0 +1,169 @@
+import { join } from "node:path";
+import {
+  AllowAmbientEffects,
+  Clock,
+  Injectable,
+  Logger,
+  LogLevel,
+  type InferEnv,
+} from "@agboss/core";
+import { DelegatedCliKind } from "../../config/factory-config.js";
+import type { ExitReportDto } from "../../dto/exit-report.dto.js";
+import type { SessionDigestDto, TerminatedReason } from "../../dto/session-digest.dto.js";
+import { factoryEnv } from "../../environments/factory.env.js";
+import { BoundaryViolationError, SessionTerminatedError } from "../../errors/factory-errors.js";
+import { AgbossCliReadPort } from "../agboss-cli/agboss-cli.ports.js";
+import { GitWorktreeReadPort, GitWorktreeWritePort } from "../git/git-worktree.ports.js";
+import { HeavySlotService } from "../heavy-slot/heavy-slot.service.js";
+import type { BoundaryPolicy } from "../workspace/boundary-policy.js";
+import { launchOf } from "./cli-launch.js";
+import { extractExitReport } from "./exit-report.js";
+import { buildSessionPrompt } from "./prompt.js";
+import type { SessionLimits } from "./session-meter.js";
+import { runSession, type SessionOutcome } from "./spawn-session.js";
+import { parserFor } from "./stream-parsers/index.js";
+import { insideOf, WorkspaceBoundaryGuard, writesOutside } from "./workspace-boundary-guard.js";
+
+export interface DelegatedSessionRequest {
+  readonly cli: DelegatedCliKind;
+  readonly model: string | undefined;
+  readonly task: string;
+  readonly worktreePath: string;
+  readonly policy: BoundaryPolicy;
+  readonly limits: SessionLimits;
+  readonly signal: AbortSignal;
+}
+
+/** What a session that kept inside its cage hands back. */
+export interface DelegatedSessionResult {
+  readonly digest: SessionDigestDto;
+  readonly report: ExitReportDto;
+  /** Layer 4: `agboss check --json` inside the target after the session. */
+  readonly postCheck: { readonly exitCode: number; readonly ok: boolean };
+}
+
+function digestOf(
+  cli: DelegatedCliKind,
+  outcome: SessionOutcome,
+  limits: SessionLimits,
+  touched: readonly string[],
+  reason: TerminatedReason,
+): SessionDigestDto {
+  const { meter } = outcome;
+  return {
+    cli,
+    toolCallCount: meter.toolCallCount,
+    subagentCount: meter.subagentCount,
+    inputTokens: meter.inputTokens,
+    outputTokens: meter.outputTokens,
+    costUsd: meter.costUsd(limits),
+    durationMs: outcome.durationMs,
+    touchedFiles: [...touched],
+    terminatedReason: reason,
+  };
+}
+
+/**
+ * A whole coding session of a vendor CLI inside the 4-layer cage: (1) a git snapshot before and a
+ * path check after, reverting any violation; (2) the CLI's JSON stream read live, its process
+ * group killed on a token, USD, silence or time breach; (3) a validated `ExitReportDto`; (4)
+ * `agboss check --json` inside the target, under a heavy-check slot, before control returns.
+ * Every end, a kill included, writes a `SessionDigestDto` to the log.
+ */
+@Injectable({
+  deps: [
+    GitWorktreeReadPort,
+    GitWorktreeWritePort,
+    AgbossCliReadPort,
+    HeavySlotService,
+    Clock,
+    Logger,
+    factoryEnv,
+  ],
+  effect: "writes-external",
+})
+@AllowAmbientEffects({
+  reason: "spawns the vendor CLI as a child process group and reads its stdout",
+})
+export class DelegatedCliSessionRunner {
+  constructor(
+    private readonly gitReads: GitWorktreeReadPort,
+    private readonly gitWrites: GitWorktreeWritePort,
+    private readonly agboss: AgbossCliReadPort,
+    private readonly slots: HeavySlotService,
+    private readonly clock: Clock,
+    private readonly logger: Logger,
+    private readonly settings: InferEnv<typeof factoryEnv>,
+  ) {}
+
+  async run(request: DelegatedSessionRequest): Promise<DelegatedSessionResult> {
+    const guard = new WorkspaceBoundaryGuard(this.gitReads, this.gitWrites, request.policy);
+    const snapshot = await guard.snapshot(request.worktreePath);
+    const launch = launchOf(
+      {
+        cli: request.cli,
+        model: request.model,
+        prompt: buildSessionPrompt(request.task, request.policy),
+        cwd: join(request.worktreePath, request.policy.subPath),
+        binaries: {
+          [DelegatedCliKind.Claude]: this.settings.claudeBinary,
+          [DelegatedCliKind.Codex]: this.settings.codexBinary,
+          [DelegatedCliKind.Agy]: this.settings.agyBinary,
+        },
+      },
+      process.env,
+    );
+    const outcome = await runSession(
+      launch,
+      parserFor(request.cli),
+      request.limits,
+      this.clock,
+      request.signal,
+    );
+    const inspection = await guard.inspect(snapshot);
+    const outside = writesOutside(request.worktreePath, outcome.meter.touched);
+    const touched = [
+      ...new Set([
+        ...inspection.changed,
+        ...[...outcome.meter.touched].flatMap((file) => insideOf(request.worktreePath, file) ?? []),
+      ]),
+    ].sort();
+    const finish = (reason: TerminatedReason): SessionDigestDto => {
+      const digest = digestOf(request.cli, outcome, request.limits, touched, reason);
+      this.logger.write({
+        level: LogLevel.Info,
+        code: "factory.session-digest",
+        message: `delegated ${request.cli} session ended: ${JSON.stringify(digest)}`,
+        time: this.clock.now(),
+      });
+      return digest;
+    };
+
+    const bad = [...inspection.violations, ...outside];
+    if (bad.length > 0) {
+      await guard.revert(snapshot);
+      throw new BoundaryViolationError(bad, finish("boundary-violation"));
+    }
+    if (outcome.cancelled) {
+      await guard.revert(snapshot);
+      request.signal.throwIfAborted();
+    }
+    if (outcome.terminated !== "completed") {
+      await guard.revert(snapshot);
+      throw new SessionTerminatedError(outcome.terminated, finish(outcome.terminated));
+    }
+    let report: ExitReportDto;
+    try {
+      report = extractExitReport(outcome.meter.finalText);
+    } catch (error) {
+      await guard.revert(snapshot);
+      finish("completed");
+      throw error;
+    }
+    const digest = finish("completed");
+    const check = await this.slots.withSlot(request.signal, () =>
+      this.agboss.checkJson(join(request.worktreePath, request.policy.subPath)),
+    );
+    return { digest, report, postCheck: { exitCode: check.exitCode, ok: check.exitCode === 0 } };
+  }
+}

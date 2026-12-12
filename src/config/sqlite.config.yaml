@@ -1,0 +1,5 @@
+# The default storage: one SQLite file (FACTORY_SQLITE_PATH). Overlay it for a laptop or one VM.
+databaseStorages:
+  factory-database-storage:
+    auditLogTtl: 2592000000
+    ledgerEntriesTtl: 2592000000

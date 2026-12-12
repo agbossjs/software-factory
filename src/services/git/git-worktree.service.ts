@@ -1,0 +1,114 @@
+import { rm } from "node:fs/promises";
+import { AllowAmbientEffects, Injectable, type InferEnv } from "@agboss/core";
+import { factoryEnv } from "../../environments/factory.env.js";
+import { InvalidTargetError } from "../../errors/factory-errors.js";
+import {
+  GitWorktreeReadPort,
+  GitWorktreeWritePort,
+  type WorktreeHandle,
+} from "./git-worktree.ports.js";
+import { parsePorcelainZ, parseWorktreeList, type ChangedPath } from "./porcelain.js";
+import { runGit } from "./run-git.js";
+import { branchOf, worktreePathOf } from "./worktree-path.js";
+
+/** Whether `git rev-parse --verify` finds the ref. */
+const hasRef = (cwd: string, ref: string): Promise<boolean> =>
+  runGit(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).then(
+    () => true,
+    () => false,
+  );
+
+/** The base a worktree starts from: `origin/<branch>` when the clone has it, else the local branch. */
+async function baseRefOf(repoPath: string, baseBranch: string): Promise<string> {
+  for (const ref of [`refs/remotes/origin/${baseBranch}`, `refs/heads/${baseBranch}`]) {
+    if (await hasRef(repoPath, ref)) return ref;
+  }
+  throw new InvalidTargetError(`base branch "${baseBranch}" does not exist in the repository`);
+}
+
+/**
+ * The factory's git worktrees, split into a reading and a writing port. It runs `git` and removes
+ * directories itself, so it says so (`@AllowAmbientEffects`); its writes are keyed by the
+ * execution id and safe to repeat.
+ */
+@Injectable({
+  deps: [factoryEnv],
+  effect: "writes-idempotent",
+  reason:
+    "worktree add/remove/revert are keyed by execution id and end in the same state when repeated",
+  injectAs: [GitWorktreeReadPort, GitWorktreeWritePort],
+})
+@AllowAmbientEffects({
+  reason: "runs git and removes a worktree directory under the worktree root",
+})
+export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWritePort {
+  constructor(private readonly settings: InferEnv<typeof factoryEnv>) {}
+
+  worktreePathOf(executionId: string): string {
+    return worktreePathOf(this.settings.worktreeRoot, executionId);
+  }
+
+  async status(worktreePath: string): Promise<readonly ChangedPath[]> {
+    return parsePorcelainZ(
+      await runGit(worktreePath, ["status", "--porcelain", "-z", "--untracked-files=all"]),
+    );
+  }
+
+  async head(worktreePath: string): Promise<string> {
+    return (await runGit(worktreePath, ["rev-parse", "HEAD"])).trim();
+  }
+
+  async diffNames(worktreePath: string, from: string, to = "HEAD"): Promise<readonly string[]> {
+    const out = await runGit(worktreePath, ["diff", "--name-only", "-z", from, to]);
+    return out.split("\0").filter((name) => name !== "");
+  }
+
+  async addWorktree(input: {
+    readonly repoPath: string;
+    readonly baseBranch: string;
+    readonly executionId: string;
+  }): Promise<WorktreeHandle> {
+    const worktreePath = this.worktreePathOf(input.executionId);
+    const branch = branchOf(input.executionId);
+    const baseRef = await baseRefOf(input.repoPath, input.baseBranch);
+    await runGit(input.repoPath, ["worktree", "prune"]);
+    const listed = parseWorktreeList(
+      await runGit(input.repoPath, ["worktree", "list", "--porcelain"]),
+    );
+    if (!listed.includes(worktreePath)) {
+      // an add that crashed halfway leaves a directory git does not know: start clean
+      await rm(worktreePath, { recursive: true, force: true });
+      await runGit(input.repoPath, ["worktree", "add", "-B", branch, worktreePath, baseRef]);
+    }
+    return { worktreePath, branch, baseRef, headSha: await this.head(worktreePath) };
+  }
+
+  async removeWorktree(input: {
+    readonly repoPath: string;
+    readonly executionId: string;
+  }): Promise<void> {
+    const worktreePath = this.worktreePathOf(input.executionId);
+    const listed = parseWorktreeList(
+      await runGit(input.repoPath, ["worktree", "list", "--porcelain"]),
+    );
+    if (listed.includes(worktreePath)) {
+      await runGit(input.repoPath, ["worktree", "remove", "--force", worktreePath]);
+    }
+    await rm(worktreePath, { recursive: true, force: true });
+    await runGit(input.repoPath, ["worktree", "prune"]);
+    const branch = branchOf(input.executionId);
+    if (await hasRef(input.repoPath, `refs/heads/${branch}`)) {
+      await runGit(input.repoPath, ["branch", "-D", branch]);
+    }
+  }
+
+  async preparePatch(worktreePath: string, head: string): Promise<string> {
+    await runGit(worktreePath, ["add", "--intent-to-add", "--all"]);
+    return runGit(worktreePath, ["diff", "--no-color", head]);
+  }
+
+  async revert(worktreePath: string, head: string): Promise<void> {
+    await runGit(worktreePath, ["reset", "--hard", head]);
+    await runGit(worktreePath, ["clean", "-fd"]);
+  }
+}

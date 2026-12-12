@@ -1,0 +1,12 @@
+{
+  "version": "0.1.2",
+  "apiLine": "0.1",
+  "revision": 0,
+  "files": {
+    "SKILL.md": "sha256-4646f35578f7a9d13d3271fb1e4dc0ff54555838cb848efc890d09124d6e80ff",
+    "playbooks/01-day0-and-static-gates.md": "sha256-68b5072c8b275486d03ee7c5bb30b3e6a3dc296324775aa4f753e5003857e039",
+    "playbooks/02-seeding-approvals-and-judge-gate.md": "sha256-c75464b2af57c6c60860c14a7495cfa3b3cf552957d2150ba7e46a023db6a7a0",
+    "playbooks/03-eval-gating-and-rollout.md": "sha256-ccb1506244edfade921fb5c888b33c88036d084b71c33236444bbd282ca4167f",
+    "playbooks/04-ci-blueprints-and-attestation.md": "sha256-8abe4a3c391e68f04b20b5b8d56751409935ecc8dd93f29ac7ed1a7311a69061"
+  }
+}

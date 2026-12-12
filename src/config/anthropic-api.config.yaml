@@ -1,0 +1,7 @@
+# The model of the controlled implementer (profiles/anthropic-api.profile.yaml says the same).
+workflows:
+  coding-task-workflow:
+    agents:
+      implementer-agent:
+        model: claude-sonnet-5-5
+        modelProvider: anthropic-api-model-provider
