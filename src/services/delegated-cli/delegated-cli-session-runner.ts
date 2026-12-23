@@ -8,7 +8,11 @@ import {
   type InferEnv,
 } from "@agboss/core";
 import { ms } from "@agboss/core/units";
-import { DelegatedCliKind, IsolationMode } from "../../config/factory-config.js";
+import {
+  DelegatedCliKind,
+  IsolationMode,
+  SUPPORTS_HOST_TOOL_RESTRICTION,
+} from "../../config/factory-config.js";
 import type { ExitReportDto } from "../../dto/exit-report.dto.js";
 import type { SessionDigestDto, TerminatedReason } from "../../dto/session-digest.dto.js";
 import { factoryEnv } from "../../environments/factory.env.js";
@@ -17,6 +21,7 @@ import {
   ContainmentError,
   FactorySandboxUnavailableError,
   SessionTerminatedError,
+  UnsupportedModeError,
 } from "../../errors/factory-errors.js";
 import { AgbossCliReadPort } from "../agboss-cli/agboss-cli.ports.js";
 import { GitWorktreeReadPort, GitWorktreeWritePort } from "../git/git-worktree.ports.js";
@@ -120,6 +125,14 @@ export class DelegatedCliSessionRunner {
         `the profile now says isolation "${profile.isolation}": the execution was resolved under another one`,
       );
     }
+    if (
+      request.isolation === IsolationMode.HostPostCheck &&
+      !SUPPORTS_HOST_TOOL_RESTRICTION[request.cli]
+    ) {
+      throw new UnsupportedModeError(
+        `${request.cli} cannot be held to a list of tools by its own flags: it runs only inside isolation container or os-sandbox, never on the host`,
+      );
+    }
     const sandbox = sandboxFor(profile, { clock: this.clock, source: process.env });
     await sandbox.ensureAvailable();
     if (sandbox.mode === IsolationMode.HostPostCheck) {
@@ -137,6 +150,7 @@ export class DelegatedCliSessionRunner {
         cli: request.cli,
         model: request.model,
         prompt: buildSessionPrompt(request.task, request.policy),
+        isolation: request.isolation,
         cwd: join(request.worktreePath, request.policy.subPath),
         binaries: {
           [DelegatedCliKind.Claude]: this.settings.claudeBinary,

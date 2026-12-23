@@ -1,7 +1,8 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { DelegatedCliKind } from "../../src/config/factory-config.js";
+import { DelegatedCliKind, IsolationMode } from "../../src/config/factory-config.js";
+import { launchOf } from "../../src/services/delegated-cli/cli-launch.js";
 import { SessionDigestDto } from "../../src/dto/session-digest.dto.js";
 import {
   BoundaryViolationError,
@@ -9,6 +10,7 @@ import {
   InvalidTargetError,
   MalformedCliReportError,
   SessionTerminatedError,
+  UnsupportedModeError,
 } from "../../src/errors/factory-errors.js";
 import { cageHarness, LIMITS } from "../support/cage-harness.js";
 import { claudeStream, exitReportText } from "../support/fake-cli.js";
@@ -443,20 +445,48 @@ describe("the delegated-cli cage: the process it starts", () => {
   });
 
   it.each([
-    [DelegatedCliKind.Codex, ["exec", "--json"]],
-    [DelegatedCliKind.Agy, ["-p", "--output-format", "stream-json"]],
-  ])("starts %s with its own command line", async (cli, args) => {
-    const harness = await cageHarness(
-      standaloneRepo(),
-      [
-        { emit: { type: "turn.completed" } },
-        { emit: { event: "result", response: exitReportText("ok"), usage: {} } },
-      ],
-      { cli },
+    [DelegatedCliKind.Codex, ["exec", "--json", "--sandbox", "workspace-write"]],
+    [DelegatedCliKind.Agy, ["-p", "--output-format", "stream-json", "--sandbox"]],
+  ])("starts %s with its own command line (inside a sandbox)", (cli, args) => {
+    const launch = launchOf(
+      { cli, model: undefined, prompt: "p", cwd: "/w", isolation: IsolationMode.Container },
+      { PATH: "/usr/bin" },
     );
-    await harness.run({ cli }).catch(() => undefined);
-    const call = JSON.parse(readFileSync(harness.cliLog, "utf8").trim()) as { args: string[] };
-    expect(call.args).toEqual(expect.arrayContaining(args));
+    expect(launch.args).toEqual(expect.arrayContaining(args));
+  });
+
+  it.each([DelegatedCliKind.Codex, DelegatedCliKind.Agy])(
+    "refuses %s on the host: its own flags cannot take its shell away",
+    async (cli) => {
+      const harness = await cageHarness(standaloneRepo(), finished, { cli });
+      const error = await failure(() => harness.run({ cli }));
+      expect(error).toBeInstanceOf(UnsupportedModeError);
+      expect(existsSync(harness.cliLog)).toBe(false);
+    },
+  );
+
+  it("holds claude to its file tools on the host, and gives it a shell only inside a sandbox", () => {
+    const argsOf = (isolation: IsolationMode): string[] => [
+      ...launchOf(
+        { cli: DelegatedCliKind.Claude, model: "sonnet", prompt: "p", cwd: "/w", isolation },
+        { PATH: "/usr/bin" },
+      ).args,
+    ];
+    const valueOf = (args: string[], flag: string): string | undefined =>
+      args[args.indexOf(flag) + 1];
+    const host = argsOf(IsolationMode.HostPostCheck);
+    expect(valueOf(host, "--tools")).toBe("Read,Edit,Write,Grep,Glob");
+    expect(valueOf(host, "--allowedTools")).toBe("Read,Edit,Write,Grep,Glob");
+    expect(valueOf(host, "--disallowedTools")).toBe("WebFetch,WebSearch,mcp__*,Bash");
+    expect(host).toEqual(
+      expect.arrayContaining(["--strict-mcp-config", "--permission-mode", "acceptEdits"]),
+    );
+    for (const isolation of [IsolationMode.Container, IsolationMode.OsSandbox]) {
+      const contained = argsOf(isolation);
+      expect(valueOf(contained, "--tools")).toBe("Read,Edit,Write,Grep,Glob,Bash");
+      expect(valueOf(contained, "--disallowedTools")).toBe("WebFetch,WebSearch,mcp__*");
+    }
+    expect(host.join(" ")).not.toMatch(/dangerously|bypassPermissions/u);
   });
 });
 

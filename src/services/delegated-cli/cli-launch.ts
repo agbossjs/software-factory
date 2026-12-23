@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import { DelegatedCliKind } from "../../config/factory-config.js";
+import { DelegatedCliKind, IsolationMode } from "../../config/factory-config.js";
 
 /** One process to run: executable, arguments, the prompt for stdin, the directory and the environment. */
 export interface CliLaunch {
@@ -19,6 +19,8 @@ export interface LaunchRequest {
   readonly model: string | undefined;
   readonly prompt: string;
   readonly cwd: string;
+  /** Where the session runs: a shell is a tool only inside a sandbox. */
+  readonly isolation: IsolationMode;
   /** Overrides the executable by name (a test's fake CLI); default the CLI's own name. */
   readonly binaries?: Partial<Record<DelegatedCliKind, string>>;
 }
@@ -70,6 +72,13 @@ export function sessionEnv(
   return env;
 }
 
+/** The file tools a delegated `claude` session has everywhere. */
+const CLAUDE_FILE_TOOLS = ["Read", "Edit", "Write", "Grep", "Glob"] as const;
+
+/** `claude`'s tools: the file tools, and `Bash` only where a sandbox holds the shell. */
+export const claudeToolsFor = (isolation: IsolationMode): readonly string[] =>
+  isolation === IsolationMode.HostPostCheck ? CLAUDE_FILE_TOOLS : [...CLAUDE_FILE_TOOLS, "Bash"];
+
 const modelArgs = (model: string | undefined, flag: string): readonly string[] =>
   model === undefined || model === "" || model === "default" ? [] : [flag, model];
 
@@ -78,7 +87,8 @@ export function launchOf(request: LaunchRequest, source: NodeJS.ProcessEnv): Cli
   const base = { stdin: request.prompt, cwd: request.cwd, env: sessionEnv(source, request.cli) };
   const binary = request.binaries?.[request.cli] ?? request.cli;
   switch (request.cli) {
-    case DelegatedCliKind.Claude:
+    case DelegatedCliKind.Claude: {
+      const tools = claudeToolsFor(request.isolation).join(",");
       return {
         ...base,
         command: binary,
@@ -89,12 +99,21 @@ export function launchOf(request: LaunchRequest, source: NodeJS.ProcessEnv): Cli
           "--verbose",
           "--permission-mode",
           "acceptEdits",
+          // the only tools the session has (--tools) and may use without asking (--allowedTools)
+          "--tools",
+          tools,
+          "--allowedTools",
+          tools,
           "--disallowedTools",
-          "WebFetch,WebSearch",
+          `WebFetch,WebSearch,mcp__*${request.isolation === IsolationMode.HostPostCheck ? ",Bash" : ""}`,
+          "--strict-mcp-config",
+          "--mcp-config",
+          '{"mcpServers":{}}',
           "--no-session-persistence",
           ...modelArgs(request.model, "--model"),
         ],
       };
+    }
     case DelegatedCliKind.Codex:
       return {
         ...base,

@@ -63,6 +63,18 @@ export interface ContainerSettings {
 /** The proxy's image when the profile names none. */
 export const DEFAULT_PROXY_IMAGE = "node:24-alpine";
 
+/**
+ * Whether the vendor CLI can be held to a list of tools by its own flags, so that, run on the
+ * host (`IsolationMode.HostPostCheck`), it has no shell and no network tool. `codex` always has its
+ * shell (its `--sandbox` limits writes, not reads) and `agy` has no tools-off flag (agboss#1221):
+ * on the host they are refused, they run only inside `Container` or `OsSandbox`.
+ */
+export const SUPPORTS_HOST_TOOL_RESTRICTION: Readonly<Record<DelegatedCliKind, boolean>> = {
+  [DelegatedCliKind.Claude]: true,
+  [DelegatedCliKind.Codex]: false,
+  [DelegatedCliKind.Agy]: false,
+};
+
 /** How the factory spreads parallel work over one repository. */
 export enum ConcurrencyStrategy {
   SerialPerRepo = "serial-per-repo",

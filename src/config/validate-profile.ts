@@ -6,6 +6,7 @@ import {
   FACTORY_ROLES,
   IsolationMode,
   NodeAutonomyMode,
+  SUPPORTS_HOST_TOOL_RESTRICTION,
   VENDOR_TERMS_URLS,
   type ContainerSettings,
   type FactoryProfile,
@@ -134,6 +135,15 @@ export function validateProfile(raw: unknown): FactoryProfile {
     );
   }
   const mode = (isolation as IsolationMode | undefined) ?? IsolationMode.Container;
+  if (mode === IsolationMode.HostPostCheck) {
+    for (const [roleName, role] of Object.entries(roles)) {
+      if (role.delegatedCli !== undefined && !SUPPORTS_HOST_TOOL_RESTRICTION[role.delegatedCli]) {
+        issues.push(
+          `roles.${roleName}: ${role.delegatedCli} cannot be held to a list of tools on the host; isolation: host-post-check refuses it (use container or os-sandbox)`,
+        );
+      }
+    }
+  }
   let container: ContainerSettings | undefined;
   if (mode === IsolationMode.Container) {
     // every run of the target's code goes into the container: no image, no start

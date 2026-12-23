@@ -218,6 +218,34 @@ describe("the container settings of a profile", () => {
   });
 });
 
+describe("a CLI that cannot be held to a list of tools", () => {
+  it.each(["codex", "agy"])("%s is refused on the host, taken in a sandbox", (cli) => {
+    const profile = {
+      ...withRole("implementer", { mode: "delegated-cli", delegatedCli: cli, model: "default" }),
+      acknowledgeVendorTermsRisk: true,
+    };
+    expect(issuesOf({ ...profile, isolation: "host-post-check", container: undefined })).toContain(
+      `roles.implementer: ${cli} cannot be held to a list of tools on the host; isolation: host-post-check refuses it (use container or os-sandbox)`,
+    );
+    expect(issuesOf({ ...profile, isolation: "os-sandbox", container: undefined })).toEqual([]);
+    expect(issuesOf(profile)).toEqual([]);
+  });
+
+  it("claude is taken on the host", () => {
+    const profile = {
+      ...withRole("implementer", {
+        mode: "delegated-cli",
+        delegatedCli: "claude",
+        model: "sonnet",
+      }),
+      acknowledgeVendorTermsRisk: true,
+      isolation: "host-post-check",
+      container: undefined,
+    };
+    expect(issuesOf(profile)).toEqual([]);
+  });
+});
+
 describe("validateProfile", () => {
   it.each(Object.values(IsolationMode))("takes the isolation %s as written", (isolation) => {
     const container = isolation === IsolationMode.Container ? { image: "x" } : undefined;
