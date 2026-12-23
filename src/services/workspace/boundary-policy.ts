@@ -1,18 +1,52 @@
+import { DelegatedCliKind } from "../../config/factory-config.js";
 import { matchesAny } from "./globs.js";
 
-/** Never writable by a node, whatever its `allowedPaths` say (the signed gates and the CI). */
-export const PROTECTED_GLOBS: readonly string[] = [
+/**
+ * What each vendor CLI loads and runs from a checkout (settings with hooks, MCP servers, rules):
+ * a session writing them would plant commands for the next session or the human. Keyed by CLI, so
+ * a CLI cannot be added without saying what its config is. `.agents` (skills and rules codex and
+ * agy read) is the agboss skills directory too: only `agboss check --sync-only` writes it, which the
+ * factory never runs inside a session's boundary (the post-session `agboss check` writes no skill).
+ */
+export const AGENT_CONFIG: Readonly<
+  Record<
+    DelegatedCliKind,
+    { readonly directories: readonly string[]; readonly files: readonly string[] }
+  >
+> = {
+  [DelegatedCliKind.Claude]: { directories: [".claude"], files: [".mcp.json", "CLAUDE.local.md"] },
+  [DelegatedCliKind.Codex]: { directories: [".codex", ".agents"], files: ["AGENTS.override.md"] },
+  [DelegatedCliKind.Agy]: { directories: [".agent", ".agents", ".gemini"], files: [] },
+};
+
+/** Directories never written, nor created, nor replaced by a link, at any depth. */
+const PROTECTED_DIRECTORIES: readonly string[] = [
+  ".git",
+  ".github",
+  ...new Set(Object.values(AGENT_CONFIG).flatMap((config) => config.directories)),
+  // the developer's tools: editor tasks and launch configs
+  ".vscode",
+];
+
+/** Files never written, at any depth. */
+const PROTECTED_FILES: readonly string[] = [
   "gates.yaml",
-  "**/gates.yaml",
   "signers.jsonl",
-  "**/signers.jsonl",
+  ...Object.values(AGENT_CONFIG).flatMap((config) => config.files),
+  ".envrc",
+  ".npmrc",
+];
+
+/**
+ * Never writable by a node, whatever its `allowedPaths` say: the signed gates and the CI, git's
+ * metadata, and what a CLI or the developer's tools load from a checkout. A directory name is
+ * protected as itself (a link of that name counts) and as everything below it, at any depth.
+ */
+export const PROTECTED_GLOBS: readonly string[] = [
+  ...PROTECTED_DIRECTORIES.flatMap((name) => [name, `**/${name}`, `${name}/**`, `**/${name}/**`]),
+  ...PROTECTED_FILES.flatMap((name) => [name, `**/${name}`]),
   "eval/approvals.jsonl",
   "**/eval/approvals.jsonl",
-  ".git/**",
-  ".git",
-  "**/.git/**",
-  "**/.git",
-  ".github/**",
 ];
 
 /** What `allowCiWorkflowEdits: true` opens again (Day-0 scaffolding only). */

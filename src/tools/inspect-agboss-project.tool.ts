@@ -4,7 +4,7 @@ import { FactoryExecutionContext } from "../contexts/factory-execution.context.j
 import { AgbossOutputDto, InspectProjectDto } from "../dto/tools/agboss-tool.dto.js";
 import { AgbossCliReadPort } from "../services/agboss-cli/agboss-cli.ports.js";
 import { GitWorktreeReadPort } from "../services/git/git-worktree.ports.js";
-import { agbossCwd, argvOf, outputOf } from "./agboss-tool-support.js";
+import { projectDirOf, argvOf, outputOf } from "./agboss-tool-support.js";
 
 @Tool({
   name: "inspect-agboss-project-tool",
@@ -27,7 +27,7 @@ export class InspectAgbossProjectTool implements ToolHandler<InspectProjectDto, 
     this.context.signal.throwIfAborted();
     return outputOf(
       await this.cli.read(
-        agbossCwd(this.context, this.git),
+        projectDirOf(this.context, this.git),
         argvOf(input.command, input.args ?? []),
       ),
     );

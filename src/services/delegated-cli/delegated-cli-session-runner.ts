@@ -221,7 +221,10 @@ export class DelegatedCliSessionRunner {
     }
     const digest = finish("completed");
     const check = await this.slots.withSlot(request.signal, () =>
-      this.agboss.checkJson(join(request.worktreePath, request.policy.subPath)),
+      this.agboss.checkJson({
+        worktreePath: request.worktreePath,
+        cwd: join(request.worktreePath, request.policy.subPath),
+      }),
     );
     // the check ran the project's code, and a process the session left may still be writing: look again
     await this.#contain(request.worktreePath);

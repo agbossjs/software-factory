@@ -5,7 +5,7 @@ import { ProjectTestsDto, TestRunDto } from "../dto/tools/agboss-tool.dto.js";
 import { GitWorktreeReadPort } from "../services/git/git-worktree.ports.js";
 import { HeavySlotService } from "../services/heavy-slot/heavy-slot.service.js";
 import { ProjectTestPort } from "../services/project-tests/project-tests.port.js";
-import { agbossCwd } from "./agboss-tool-support.js";
+import { projectDirOf } from "./agboss-tool-support.js";
 
 @Tool({
   name: "run-project-tests-tool",
@@ -29,7 +29,7 @@ export class RunProjectTestsTool implements ToolHandler<ProjectTestsDto, TestRun
 
   async execute(): Promise<TestRunDto> {
     const { signal } = this.context;
-    const cwd = agbossCwd(this.context, this.git);
-    return this.slots.withSlot(signal, () => this.tests.run(cwd, signal));
+    const dir = projectDirOf(this.context, this.git);
+    return this.slots.withSlot(signal, () => this.tests.run(dir, signal));
   }
 }

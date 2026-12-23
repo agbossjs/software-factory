@@ -17,7 +17,7 @@ import {
   descendantsIn,
   parseProcessRows,
 } from "../../../../src/services/delegated-cli/sandbox/process-tracker.js";
-import { denyUnixSocketsFilter } from "../../../../src/services/delegated-cli/sandbox/seccomp-filter.js";
+import { sandboxSeccompFilter } from "../../../../src/services/delegated-cli/sandbox/seccomp-filter.js";
 import { runBounded } from "../../../../src/services/process/run-bounded.js";
 import { scratchDir } from "../../../support/git-fixture.js";
 import { RealClock } from "../../../support/settings.js";
@@ -32,7 +32,7 @@ describe("the OS sandbox's rules", () => {
       scratchPath: "/private/var/folders/x/T/sf-sandbox-1",
       hiddenPaths: ["/Users/me", "/private/var/folders/x/T"],
       readOnlyPaths: ["/Users/me/.nvm/versions/node/v24"],
-      network: false,
+      proxyPort: undefined,
     });
     const lines = profile.split("\n");
     expect(lines[1]).toBe("(deny default)");
@@ -70,13 +70,12 @@ describe("the OS sandbox's rules", () => {
       scratchPath: "/s",
       hiddenPaths: [],
       readOnlyPaths: [],
-      network: true,
+      proxyPort: 41234,
     });
-    expect(online).toContain("(allow network-outbound (remote ip))");
-    expect(online).toContain('(allow network-outbound (literal "/private/var/run/mDNSResponder"))');
-    expect(online).not.toContain("(allow network*)");
-    expect(online).toContain('(global-name "com.apple.trustd.agent")');
-    expect(profile).not.toContain("trustd");
+    // the model proxy's port on 127.0.0.1, and nothing else: no host, no DNS, no Unix socket
+    expect(online).toContain('(allow network-outbound (remote ip "localhost:41234"))');
+    expect(online.match(/network-outbound/gu)).toHaveLength(1);
+    expect(online).not.toMatch(/\(allow network\*\)|remote ip\)|mDNSResponder|trustd/u);
   });
 
   it("quotes a path so it cannot end the rule", () => {
@@ -85,18 +84,19 @@ describe("the OS sandbox's rules", () => {
       scratchPath: "/s",
       hiddenPaths: [],
       readOnlyPaths: [],
-      network: false,
+      proxyPort: undefined,
     });
     expect(profile).toContain('(subpath "/w/a\\") (allow file-write* (subpath \\"/")');
   });
 
-  it("bwrap: a read-only root, HOME, /tmp and /run emptied, the worktree the only writable mount", () => {
+  it("bwrap: a read-only root, HOME, /tmp, /var/tmp and /run emptied, the worktree the only writable mount", () => {
     const args = bwrapArgs({
       worktreePath: "/home/me/w/exec-1",
+      dotGit: "/home/me/w/exec-1/.git",
       homePaths: ["/home/me"],
       readOnlyPaths: ["/home/me/.nvm/versions/node/v24"],
       cwd: "/home/me/w/exec-1/app",
-      network: false,
+      model: undefined,
       command: "/usr/bin/agboss",
       args: ["check", "--json"],
       seccompFd: 3,
@@ -109,6 +109,7 @@ describe("the OS sandbox's rules", () => {
       "--unshare-net",
       "--ro-bind / /",
       "--tmpfs /tmp",
+      "--tmpfs /var/tmp",
       "--tmpfs /run",
       "--tmpfs /home/me",
       "--bind /home/me/w/exec-1 /home/me/w/exec-1",
@@ -124,18 +125,31 @@ describe("the OS sandbox's rules", () => {
       joined.indexOf("--ro-bind /home/me/w/exec-1/.git"),
     );
     expect(args.slice(args.indexOf("--") + 1)).toEqual(["/usr/bin/agboss", "check", "--json"]);
-    expect(
-      bwrapArgs({
-        worktreePath: "/w",
-        homePaths: [],
-        readOnlyPaths: [],
-        cwd: "/w",
-        network: true,
-        command: "c",
-        args: [],
-        seccompFd: 3,
-      }),
-    ).not.toContain("--unshare-net");
+    expect(joined).not.toContain("/run/factory");
+    // a vendor session: its own network namespace too, the run's directory read-only, the CLI
+    // started by the forwarder that carries 127.0.0.1:3128 to the proxy's socket
+    const session = bwrapArgs({
+      worktreePath: "/w",
+      dotGit: "/w/.git",
+      homePaths: [],
+      readOnlyPaths: [],
+      cwd: "/w",
+      model: { runDir: "/tmp/sf-run-1", node: "/usr/bin/node", port: 3128 },
+      command: "claude",
+      args: ["-p"],
+      seccompFd: 3,
+    });
+    expect(session).toContain("--unshare-net");
+    expect(session.join(" ")).toContain("--ro-bind /tmp/sf-run-1 /run/factory");
+    expect(session.slice(session.indexOf("--") + 1)).toEqual([
+      "/usr/bin/node",
+      "/run/factory/forwarder.cjs",
+      "3128",
+      "/run/factory/model.sock",
+      "--",
+      "claude",
+      "-p",
+    ]);
   });
 
   it("exposes a CLI's own directory or package, never a parent", () => {
@@ -217,18 +231,20 @@ describe("the processes of a run", () => {
 describe("the seccomp filter of a Linux run", () => {
   const ALLOW = 0x7fff0000;
   const EACCES = 0x00050000 | 13;
+  const EPERM = 0x00050000 | 1;
   const KILL = 0x80000000;
   it.each([
-    ["x64", 0xc000003e, 41, 0x40000000 + 41],
-    ["arm64", 0xc00000b7, 198, undefined],
+    ["x64", 0xc000003e, 41, [248, 249, 250], 0x40000000 + 41],
+    ["arm64", 0xc00000b7, 198, [217, 218, 219], undefined],
   ] as const)(
-    "%s: no Unix socket, no io_uring; everything else passes",
-    (arch, audit, socketNr, x32) => {
-      const program = denyUnixSocketsFilter(arch);
-      expect(runFilter(program, { nr: socketNr, arch: audit, arg0: 1 })).toBe(EACCES);
-      expect(runFilter(program, { nr: socketNr, arch: audit, arg0: 2 })).toBe(ALLOW);
-      expect(runFilter(program, { nr: socketNr, arch: audit, arg0: 10 })).toBe(ALLOW);
+    "%s: no io_uring, no kernel keyring; sockets and everything else pass",
+    (arch, audit, socketNr, keyring, x32) => {
+      const program = sandboxSeccompFilter(arch);
       expect(runFilter(program, { nr: 425, arch: audit, arg0: 0 })).toBe(EACCES);
+      for (const nr of keyring)
+        expect(runFilter(program, { nr, arch: audit, arg0: 0 })).toBe(EPERM);
+      // the run's own network namespace keeps the host's sockets out: socket() itself passes
+      expect(runFilter(program, { nr: socketNr, arch: audit, arg0: 1 })).toBe(ALLOW);
       expect(runFilter(program, { nr: 0, arch: audit, arg0: 1 })).toBe(ALLOW);
       // another architecture's calls are not judged: they kill
       expect(runFilter(program, { nr: socketNr, arch: 0x40000003, arg0: 1 })).toBe(KILL);
@@ -238,7 +254,7 @@ describe("the seccomp filter of a Linux run", () => {
   );
 
   it("refuses an architecture it does not know", () => {
-    expect(() => denyUnixSocketsFilter("ia32")).toThrow(/no seccomp filter/u);
+    expect(() => sandboxSeccompFilter("ia32")).toThrow(/no seccomp filter/u);
   });
 });
 
@@ -248,6 +264,41 @@ describe("OsNativeSandbox fails closed", () => {
     clock: new RealClock(),
     source: { PATH: scratchDir("sf-empty-bin-") },
     platform,
+    acceptUntrackedSpawnRisk: true,
+  });
+
+  it("on macOS unless the profile accepts the untracked-spawn risk; Linux does not ask", async () => {
+    const calls: string[] = [];
+    const recording: RunSandboxCommand = (command) => {
+      calls.push(command);
+      return failing(command, [], {}, 0);
+    };
+    const refused = new OsNativeSandbox({
+      ...deps("darwin", recording),
+      acceptUntrackedSpawnRisk: false,
+    });
+    await expect(refused.ensureAvailable()).rejects.toThrow(
+      /posix_spawn.*osSandbox: \{ acceptUntrackedSpawnRisk: true \}/u,
+    );
+    const worktree = scratchDir("sf-wt-");
+    writeFileSync(join(worktree, ".git"), "gitdir: /x\n");
+    await expect(
+      refused.prepare(
+        { command: "/usr/bin/true", args: [], stdin: "", cwd: worktree, env: { PATH: "/usr/bin" } },
+        { worktreePath: worktree, imageCommand: ["true"] },
+      ),
+    ).rejects.toBeInstanceOf(FactorySandboxUnavailableError);
+    // refused before sandbox-exec is even asked
+    expect(calls).toEqual([]);
+    // with the flag the probe runs (and here fails: the fake runner refuses)
+    await expect(new OsNativeSandbox(deps("darwin", recording)).ensureAvailable()).rejects.toThrow(
+      /does not run a profile/u,
+    );
+    expect(calls).toEqual(["/usr/bin/sandbox-exec"]);
+    // Linux without the flag goes on to its own checks
+    await expect(
+      new OsNativeSandbox({ ...deps("linux"), acceptUntrackedSpawnRisk: false }).ensureAvailable(),
+    ).rejects.toThrow(/no bwrap/u);
   });
 
   it("when the CLI's installation is HOME itself (it would expose all of it)", async () => {
@@ -301,7 +352,19 @@ const PROBE = String.raw`#!/usr/bin/env node
 const fs = require("node:fs");
 const net = require("node:net");
 const can = (fn) => { try { fn(); return true; } catch { return false; } };
-const [secret, outside, port, socketPath, tmpSecret] = process.argv.slice(2);
+const [secret, outside, port, socketPath, tmpSecret, testPid] = process.argv.slice(2);
+// the model proxy, when this run has one: its status for a path and a key (never an upstream call:
+// the paths asked for are refused by the proxy itself)
+const viaProxy = async (path, key) => {
+  const base = process.env.ANTHROPIC_BASE_URL;
+  if (base === undefined) return "no proxy";
+  try {
+    const response = await fetch(base + path, { method: "POST", headers: { "x-api-key": key }, body: "{}" });
+    return response.status;
+  } catch (error) {
+    return "error " + (error.cause?.code ?? error.message);
+  }
+};
 // a process that leaves the session's group (posix_spawn with a new session) and outlives it
 const daemon = require("node:child_process").spawn("/bin/sleep", ["120"], { detached: true, stdio: "ignore" });
 daemon.unref();
@@ -310,9 +373,9 @@ const viaUnix = () => new Promise((resolve) => {
   const socket = net.connect(socketPath, () => { resolve(true); socket.destroy(); });
   socket.once("error", () => resolve(false));
 });
-// the test process (the probe's parent) has PII_PSEUDONYM_KEY in its environment (vitest.config.ts)
+// the test process has PII_PSEUDONYM_KEY in its environment (vitest.config.ts)
 const parentEnv = () => {
-  const out = require("node:child_process").spawnSync("/bin/ps", ["-E", "-p", String(process.ppid), "-o", "command"], { encoding: "utf8" });
+  const out = require("node:child_process").spawnSync("/bin/ps", ["-E", "-p", testPid, "-o", "command"], { encoding: "utf8" });
   return (out.stdout ?? "").includes("PII_PSEUDONYM_KEY");
 };
 const swapWorktree = () => can(() => {
@@ -337,6 +400,9 @@ const reach = () => new Promise((resolve) => {
     credential: process.env.ANTHROPIC_API_KEY ?? null,
     claudeConfigDir: process.env.CLAUDE_CONFIG_DIR ?? null,
     network: await reach(),
+    baseUrl: process.env.ANTHROPIC_BASE_URL ?? null,
+    proxyFiles: await viaProxy("/v1/files", process.env.ANTHROPIC_API_KEY ?? ""),
+    proxyAttackerKey: await viaProxy("/v1/messages", "sk-ant-attacker"),
     unixSocket: await viaUnix(),
     parentEnv: parentEnv(),
     swappedWorktree: swapWorktree(),
@@ -383,6 +449,7 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
       run: hostSandboxCommand(clock),
       clock,
       source: { PATH: process.env["PATH"] ?? "", HOME: home, ANTHROPIC_API_KEY: "sk-test-only" },
+      acceptUntrackedSpawnRisk: true,
     });
     await sandbox.ensureAvailable();
     const prepared = await sandbox.prepare(
@@ -394,6 +461,7 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
           String((listener.address() as AddressInfo).port),
           socketPath,
           tmpSecret,
+          String(process.pid),
         ],
         stdin: "",
         cwd: worktree,
@@ -434,8 +502,10 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
     >;
   }
 
-  it("a vendor session: HOME hidden, the worktree writable, .git and the rest not, its credential only", async () => {
+  it("a vendor session: HOME hidden, the worktree writable, .git and the rest not, its model through the proxy only, no credential", async () => {
     const result = await probe(DelegatedCliKind.Claude);
+    expect(result["credential"]).not.toBe("sk-test-only");
+    expect(String(result["credential"])).toMatch(/^[0-9a-f]{64}$/u);
     expect(result).toMatchObject({
       readSecret: false,
       readTmp: false,
@@ -443,9 +513,12 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
       wroteDotGit: false,
       wroteOutside: false,
       wroteHome: true,
-      credential: "sk-test-only",
       claudeConfigDir: null,
-      network: true,
+      // the model proxy is reachable, and refuses what is not a model call or not the run's token
+      proxyFiles: 403,
+      proxyAttackerKey: 401,
+      // nothing else on the host is
+      network: false,
       unixSocket: false,
       parentEnv: false,
       swappedWorktree: false,
@@ -461,6 +534,7 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
       wroteDotGit: false,
       wroteOutside: false,
       credential: null,
+      baseUrl: null,
       network: false,
       unixSocket: false,
       parentEnv: false,

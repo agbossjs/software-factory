@@ -4,6 +4,7 @@ import { VENDOR_TERMS_URLS, usesSubscriptionCli } from "../../config/validate-pr
 import { UNISOLATED_HOST_MODE } from "../delegated-cli/sandbox/host-post-check-sandbox.js";
 import { sandboxFor } from "../delegated-cli/sandbox/sandbox-for.js";
 import { FactoryProfileService } from "./factory-profile.service.js";
+import { refuseUnfrontedVendors } from "./sandbox-vendors.js";
 
 /**
  * The profile is read and checked when the application starts, not at the first call: an invalid
@@ -28,6 +29,7 @@ export class FactoryStartupService {
     const profile = await this.profiles.current();
     // every run of the target's code (a session, agboss check, npm test) goes through the sandbox
     await sandboxFor(profile, { clock: this.clock, source: process.env }).ensureAvailable();
+    refuseUnfrontedVendors(profile, process.env);
     if (profile.isolation === IsolationMode.HostPostCheck) {
       this.logger.write({
         level: LogLevel.Warn,

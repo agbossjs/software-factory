@@ -1,0 +1,206 @@
+import { once } from "node:events";
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingHttpHeaders,
+  type Server,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  createModelProxy,
+  proxySettingsOf,
+  routeAllowed,
+  upstreamHeaders,
+  type ModelProxySettings,
+  type SendUpstream,
+} from "../../../../src/services/delegated-cli/sandbox/model-proxy.js";
+
+const TOKEN = "t".repeat(64);
+const SETTINGS: ModelProxySettings = {
+  upstream: "https://api.anthropic.com",
+  routes: ["POST /v1/messages", "POST /v1/messages/count_tokens"],
+  runToken: TOKEN,
+  auth: "x-api-key",
+  credential: "sk-real-key",
+};
+
+describe("what the model proxy serves", () => {
+  it.each([
+    ["POST", "/v1/messages", true],
+    ["POST", "/v1/messages?beta=true", true],
+    ["POST", "/v1/messages/count_tokens", true],
+    ["GET", "/v1/messages", false],
+    ["POST", "/v1/files", false],
+    ["POST", "/v1/messages/batches", false],
+    ["POST", "/v1/messages/", false],
+    ["POST", "//evil.test/v1/messages", false],
+    ["POST", "/v1/%6dessages", false],
+    ["POST", "/v1/messages/../files", false],
+    ["POST", "http://api.anthropic.com/v1/messages", false],
+  ] as const)("%s %s → %s", (method, url, allowed) => {
+    expect(routeAllowed(method, url, SETTINGS.routes)).toBe(allowed);
+  });
+
+  it("sends upstream the real credential only, never the client's, and no cookie", () => {
+    const incoming: IncomingHttpHeaders = {
+      "x-api-key": TOKEN,
+      authorization: "Bearer attacker-key",
+      cookie: "session=1",
+      "x-goog-api-key": "other",
+      "anthropic-version": "2023-06-01",
+      "anthropic-beta": "prompt-caching",
+      "content-type": "application/json",
+      host: "proxy:3128",
+      "x-forwarded-for": "1.2.3.4",
+    };
+    expect(upstreamHeaders(incoming, SETTINGS)).toEqual({
+      "anthropic-version": "2023-06-01",
+      "anthropic-beta": "prompt-caching",
+      "content-type": "application/json",
+      "x-api-key": "sk-real-key",
+    });
+    expect(
+      upstreamHeaders(incoming, { auth: "bearer-oauth", credential: "oauth-token" }),
+    ).toMatchObject({
+      authorization: "Bearer oauth-token",
+      "anthropic-beta": "prompt-caching,oauth-2025-04-20",
+    });
+    expect(upstreamHeaders(incoming, { auth: "bearer", credential: "k" })).not.toHaveProperty(
+      "x-api-key",
+    );
+  });
+
+  it("reads its settings strictly", () => {
+    const env = {
+      MODEL_PROXY_UPSTREAM: "https://api.anthropic.com",
+      MODEL_PROXY_ROUTES: "POST /v1/messages",
+      MODEL_PROXY_RUN_TOKEN: TOKEN,
+      MODEL_PROXY_AUTH: "x-api-key",
+      MODEL_PROXY_CREDENTIAL: "k",
+    };
+    expect(proxySettingsOf(env).upstream).toBe("https://api.anthropic.com");
+    for (const [key, value] of [
+      ["MODEL_PROXY_UPSTREAM", "http://api.anthropic.com"],
+      ["MODEL_PROXY_UPSTREAM", "https://api.anthropic.com/v1"],
+      ["MODEL_PROXY_ROUTES", "POST v1/messages"],
+      ["MODEL_PROXY_RUN_TOKEN", "short"],
+      ["MODEL_PROXY_AUTH", "basic"],
+      ["MODEL_PROXY_CREDENTIAL", ""],
+    ] as const) {
+      expect(() => proxySettingsOf({ ...env, [key]: value })).toThrow();
+    }
+  });
+});
+
+describe("the model proxy as a server", () => {
+  const servers: Server[] = [];
+  afterEach(async () => {
+    await Promise.all(
+      servers.splice(0).map((server) => new Promise((resolve) => server.close(resolve))),
+    );
+  });
+  const listen = async (server: Server): Promise<number> => {
+    servers.push(server);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    return (server.address() as AddressInfo).port;
+  };
+
+  /** An upstream that records what it got and answers with a cookie it must not pass on. */
+  async function upstream() {
+    const seen: { method?: string; url?: string; headers: IncomingHttpHeaders; body: string }[] =
+      [];
+    const port = await listen(
+      createServer((request, response) => {
+        let body = "";
+        request.on("data", (chunk: Buffer) => (body += chunk.toString("utf8")));
+        request.on("end", () => {
+          seen.push({ method: request.method, url: request.url, headers: request.headers, body });
+          response.writeHead(200, { "content-type": "application/json", "set-cookie": "a=b" });
+          response.end('{"ok":true}');
+        });
+      }),
+    );
+    // the proxy's https request, sent to the local server instead
+    const send = ((
+      url: URL,
+      options: { method?: string; headers?: Record<string, string> },
+      callback: (response: import("node:http").IncomingMessage) => void,
+    ) =>
+      httpRequest(
+        {
+          host: "127.0.0.1",
+          port,
+          path: `${url.pathname}${url.search}`,
+          method: options.method,
+          headers: options.headers,
+        },
+        callback,
+      )) as unknown as SendUpstream;
+    return { seen, send };
+  }
+
+  const call = async (
+    port: number,
+    method: string,
+    path: string,
+    headers: Record<string, string>,
+    body = "",
+  ) => {
+    const request = httpRequest({ host: "127.0.0.1", port, method, path, headers });
+    request.end(body);
+    const [response] = (await once(request, "response")) as [import("node:http").IncomingMessage];
+    let text = "";
+    for await (const chunk of response) text += String(chunk);
+    return { status: response.statusCode, headers: response.headers, text };
+  };
+
+  it("forwards a model call with the real credential, and answers without the upstream's cookie", async () => {
+    const { seen, send } = await upstream();
+    const port = await listen(createModelProxy(SETTINGS, send));
+    const answer = await call(
+      port,
+      "POST",
+      "/v1/messages?beta=true",
+      { "x-api-key": TOKEN, "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      '{"model":"m"}',
+    );
+    expect(answer).toMatchObject({ status: 200, text: '{"ok":true}' });
+    expect(answer.headers["set-cookie"]).toBeUndefined();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      method: "POST",
+      url: "/v1/messages?beta=true",
+      body: '{"model":"m"}',
+    });
+    expect(seen[0]?.headers["x-api-key"]).toBe("sk-real-key");
+  });
+
+  it("refuses another endpoint, and a missing or wrong run token, before anything goes upstream", async () => {
+    const { seen, send } = await upstream();
+    const port = await listen(createModelProxy(SETTINGS, send));
+    expect((await call(port, "POST", "/v1/files", { "x-api-key": TOKEN })).status).toBe(403);
+    expect((await call(port, "POST", "/v1/messages/batches", { "x-api-key": TOKEN })).status).toBe(
+      403,
+    );
+    expect((await call(port, "POST", "/v1/messages", {})).status).toBe(401);
+    // the attacker's own key in place of the run token: refused, never sent on
+    expect((await call(port, "POST", "/v1/messages", { "x-api-key": "sk-attacker" })).status).toBe(
+      401,
+    );
+    expect(
+      (await call(port, "POST", "/v1/messages", { authorization: `Bearer ${TOKEN}x` })).status,
+    ).toBe(401);
+    expect(seen).toEqual([]);
+  });
+
+  it("takes the run token as a bearer too", async () => {
+    const { seen, send } = await upstream();
+    const port = await listen(createModelProxy({ ...SETTINGS, auth: "bearer" }, send));
+    expect(
+      (await call(port, "POST", "/v1/messages", { authorization: `Bearer ${TOKEN}` })).status,
+    ).toBe(200);
+    expect(seen[0]?.headers.authorization).toBe("Bearer sk-real-key");
+  });
+});

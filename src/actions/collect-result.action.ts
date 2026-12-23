@@ -76,7 +76,7 @@ export class CollectResultAction implements ActionHandler<CollectResultAction> {
       MAX_PATCH_CHARS,
     );
     const check = await this.slots.withSlot(this.context.signal, () =>
-      this.agboss.checkJson(join(worktreePath, this.context.subPath)),
+      this.agboss.checkJson({ worktreePath, cwd: join(worktreePath, this.context.subPath) }),
     );
     // the result is a value now: the worktree has done its job
     await this.idempotency.fenced("remove-worktree", () =>

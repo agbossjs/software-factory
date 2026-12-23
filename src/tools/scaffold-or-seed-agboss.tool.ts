@@ -4,7 +4,7 @@ import { FactoryExecutionContext } from "../contexts/factory-execution.context.j
 import { AgbossOutputDto, ScaffoldProjectDto } from "../dto/tools/agboss-tool.dto.js";
 import { AgbossCliWritePort } from "../services/agboss-cli/agboss-cli.ports.js";
 import { GitWorktreeReadPort } from "../services/git/git-worktree.ports.js";
-import { agbossCwd, argvOf, outputOf } from "./agboss-tool-support.js";
+import { projectDirOf, argvOf, outputOf } from "./agboss-tool-support.js";
 
 /** Never `eval approve`, `eval deprecate`, `signers` or a holdout: the command list refuses them in the port. */
 @Tool({
@@ -30,7 +30,7 @@ export class ScaffoldOrSeedAgbossTool implements ToolHandler<ScaffoldProjectDto,
     const argv = argvOf(input.command, input.args ?? []);
     return outputOf(
       await this.cli.write(
-        agbossCwd(this.context, this.git),
+        projectDirOf(this.context, this.git),
         input.command === "create" ? [...argv, "--yes"] : argv,
       ),
     );

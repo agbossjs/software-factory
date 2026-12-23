@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { lstat } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import { basename, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Clock } from "@agboss/core";
 import { ms } from "@agboss/core/units";
@@ -16,6 +16,7 @@ import {
 } from "../../../errors/factory-errors.js";
 import type { CliLaunch } from "../cli-launch.js";
 import {
+  OWNER_LABEL,
   proxyRunArgs,
   sessionNamesOf,
   workerRunArgs,
@@ -23,11 +24,17 @@ import {
 } from "./container-args.js";
 import { findExecutable } from "./find-executable.js";
 import type { SandboxBackend, SandboxedLaunch, SandboxScope } from "./sandbox-backend.js";
-import type { RunSandboxCommand } from "./sandbox-command.js";
-import { VENDOR_ACCESS } from "./vendor-access.js";
+import {
+  hostSandboxProcess,
+  type RunSandboxCommand,
+  type SandboxProcess,
+  type StartSandboxProcess,
+} from "./sandbox-command.js";
+import { credentialOf, VENDOR_FRONTING, type VendorFronting } from "./vendor-access.js";
+import { checkedWorktree } from "./worktree-root.js";
 
-/** The egress proxy's script, mounted into the proxy container (Node runs it, types stripped). */
-const PROXY_SCRIPT = fileURLToPath(new URL("./egress-proxy.ts", import.meta.url));
+/** The model proxy's script, mounted into the proxy container (Node runs it, types stripped). */
+const PROXY_SCRIPT = fileURLToPath(new URL("./model-proxy.ts", import.meta.url));
 
 /** Variables the runtime client itself needs to find its engine and its config. */
 const CLIENT_VARIABLES = [
@@ -46,9 +53,9 @@ const CLIENT_VARIABLES = [
 ] as const;
 
 /**
- * The internal network of a proxied session gives the host no address on its bridge
+ * The internal network of a vendor session gives the host no address on its bridge
  * (`gateway_mode=isolated`): without it the session container could reach every service listening
- * on the host through the bridge's gateway, around the proxy. Docker has the mode from 28.0.
+ * on the host through the bridge's gateway. Docker has the mode from 28.0.
  */
 const ISOLATED_GATEWAY = [
   "--opt",
@@ -60,15 +67,20 @@ const ISOLATED_GATEWAY_SINCE: readonly [number, number] = [28, 0];
 
 const COMMAND_MS = 60_000;
 const PROXY_READY_MS = 30_000;
-const POLL_MS = 250;
 
 export interface OciContainerDeps {
   readonly run: RunSandboxCommand;
   readonly clock: Clock;
-  /** The factory's own environment: `PATH` to find the runtime, the credentials to pass on. */
+  /** The factory's own environment: `PATH` to find the runtime, the credential the proxy holds. */
   readonly source: NodeJS.ProcessEnv;
+  /** Starts the model proxy's container client; default the real one. */
+  readonly start?: StartSandboxProcess;
   /** The run's id; default a random one. */
   readonly newId?: () => string;
+  /** The run's token; default 32 random bytes. */
+  readonly newToken?: () => string;
+  /** This factory process, as the label of what it starts: `<host>:<pid>`. */
+  readonly owner?: string;
 }
 
 /** Whether `version` (`28.1.1`, `28.0.0-rc.1`) is at least `[major, minor]`. */
@@ -82,15 +94,34 @@ export function versionAtLeast(
   return have > major || (have === major && haveMinor >= minor);
 }
 
+/** `<host>:<pid>` of this factory process: what its containers are labelled with. */
+export const factoryOwner = (): string => `${hostname()}:${String(process.pid)}`;
+
+/** Whether the process of an owner label is alive on this host (`undefined`: not this host's). */
+function ownerAlive(owner: string): boolean | undefined {
+  const at = owner.lastIndexOf(":");
+  if (at < 0 || owner.slice(0, at) !== hostname()) return undefined;
+  const pid = Number(owner.slice(at + 1));
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: unknown }).code === "EPERM";
+  }
+}
+
 /**
  * `IsolationMode.Container`: the run happens in a `docker` / `podman` container that mounts only
- * the worktree (its `.git` file read-only), with no capability, no new privilege, a read-only root,
- * a bounded process count and an empty tmpfs `HOME`. A vendor session reaches its model API through
- * an allowlisting proxy in a container of its own (the session container's network is internal,
- * with no address of the host on it: there is no route around the proxy), or nothing
- * (`egress: none`); a run of the target's own code (`agboss check`, `npm test`) gets no network and
- * no credential. The containers and the network are removed when the run ends, however it ends,
- * and their absence is confirmed: anything left is a `ContainmentError`.
+ * the worktree (its `.git` read-only), with no capability, no new privilege, a read-only root,
+ * bounded processes, memory and CPU, and an empty tmpfs `HOME`, from an image checked by id and
+ * never pulled. A vendor session never holds its credential: it reaches its model API through a
+ * model proxy in a container of its own that injects the credential and serves the model endpoints
+ * only; the session container's network is internal, with no address of the host on it. A run of
+ * the target's own code (`agboss check`, `npm test`) gets no network. Containers and networks
+ * carry this factory's label: those of a factory that is gone are removed before a run; a run's
+ * own are removed when it ends, and their absence confirmed — anything left is a
+ * `ContainmentError`.
  */
 export class OciContainerSandbox implements SandboxBackend {
   readonly mode = IsolationMode.Container;
@@ -108,7 +139,7 @@ export class OciContainerSandbox implements SandboxBackend {
         `egress: proxy needs docker >= ${ISOLATED_GATEWAY_SINCE.join(".")} (an internal network with an isolated gateway); ${basename(runtime)} is not supported for it — use docker, or egress: none`,
       );
     }
-    const env = this.#clientEnv([]);
+    const env = this.#clientEnv({});
     const server = await this.deps.run(
       runtime,
       ["version", "--format", "{{.Server.Version}}"],
@@ -125,62 +156,111 @@ export class OciContainerSandbox implements SandboxBackend {
         `egress: proxy needs docker >= ${ISOLATED_GATEWAY_SINCE.join(".")} for an isolated network gateway; the engine is ${server.stdout.trim()}`,
       );
     }
-    const images = [this.settings.image, ...(this.#proxied() ? [this.settings.proxyImage] : [])];
-    for (const image of images) {
-      const inspected = await this.deps.run(
-        runtime,
-        ["image", "inspect", "--format", "{{.Id}}", image],
-        env,
-        COMMAND_MS,
-      );
-      if (inspected.exitCode !== 0 || inspected.timedOut) {
-        // never pulled on the fly: what runs the session is an image somebody chose and fetched
-        throw this.#unavailable(`the image "${image}" is not present (pull or build it first)`);
-      }
+    for (const image of [
+      this.settings.image,
+      ...(this.#proxied() ? [this.settings.proxyImage] : []),
+    ]) {
+      await this.#imageId(runtime, env, image);
     }
+    await this.#sweepStale(runtime, env);
   }
 
   async prepare(launch: CliLaunch, scope: SandboxScope): Promise<SandboxedLaunch> {
     const runtime = await this.#runtime();
-    // a bind mount of a missing path makes the runtime create it, inside the worktree: refuse instead
-    if ((await lstat(join(scope.worktreePath, ".git")).catch(() => undefined)) === undefined) {
-      throw this.#unavailable(`the worktree ${scope.worktreePath} has no .git to mount read-only`);
-    }
-    const access = scope.vendor === undefined ? undefined : VENDOR_ACCESS[scope.vendor];
-    const credentials = access?.credentialVariables ?? [];
+    // the worktree the execution names, checked: a .git link would make the mount follow it
+    const { root, dotGit } = await checkedWorktree(this.mode, scope.worktreePath);
+    const inside = relative(scope.worktreePath, launch.cwd);
+    if (inside.startsWith("..")) throw this.#unavailable(`${launch.cwd} is outside the worktree`);
+    const cwd = join(root, inside);
+    const fronting = this.#frontingOf(scope);
     const names = sessionNamesOf((this.deps.newId ?? randomUUID)());
-    const env = this.#clientEnv(credentials);
-    const proxied = access !== undefined && this.#proxied();
-    const teardown = once(() => this.#teardown(runtime, names, env, proxied));
-    let proxyAddress: string | undefined;
-    if (proxied) {
-      try {
-        proxyAddress = await this.#startProxy(runtime, names, env, [
-          ...access.hosts,
-          ...this.settings.allowHosts,
-        ]);
-      } catch (error) {
-        await teardown();
-        throw error;
-      }
-    }
+    const owner = this.deps.owner ?? factoryOwner();
+    const token = (this.deps.newToken ?? (() => randomBytes(32).toString("hex")))();
+    const workerEnv = this.#clientEnv(
+      fronting === undefined ? {} : { [fronting.vendor.tokenVariable]: token },
+    );
+    // everything that can fail without the proxy is settled before the proxy (and the credential
+    // it holds) starts: the worker's image, the mounts
+    const image = await this.#imageId(runtime, workerEnv, this.settings.image);
     const uid = process.getuid?.();
     const gid = process.getgid?.();
-    const args = workerRunArgs({
-      names,
-      image: this.settings.image,
-      imageCommand: scope.imageCommand,
-      args: launch.args,
-      worktreePath: scope.worktreePath,
-      cwd: launch.cwd,
-      proxyAddress,
-      passedVariables: credentials,
-      user: uid === undefined || gid === undefined ? undefined : { uid, gid },
+    const argsWith = (proxyAddress: string | undefined): string[] =>
+      workerRunArgs({
+        names,
+        owner,
+        image,
+        imageCommand: scope.imageCommand,
+        args: launch.args,
+        worktreePath: root,
+        dotGit,
+        cwd,
+        model:
+          fronting === undefined || proxyAddress === undefined
+            ? undefined
+            : {
+                proxyAddress,
+                baseUrlVariable: fronting.vendor.baseUrlVariable,
+                baseUrlPath: fronting.vendor.baseUrlPath,
+                tokenVariable: fronting.vendor.tokenVariable,
+                env: fronting.vendor.env,
+              },
+        user: uid === undefined || gid === undefined ? undefined : { uid, gid },
+      });
+    // the mounts are checked here (a path --mount cannot carry throws), still without a proxy
+    argsWith(fronting === undefined ? undefined : "0.0.0.0");
+    let proxy: SandboxProcess | undefined;
+    const teardown = once(() => {
+      proxy?.stop();
+      return this.#teardown(runtime, names, workerEnv, fronting !== undefined);
     });
-    return {
-      launch: { command: runtime, args, stdin: launch.stdin, cwd: launch.cwd, env },
-      teardown,
-    };
+    try {
+      let proxyAddress: string | undefined;
+      if (fronting !== undefined) {
+        proxyAddress = await this.#startProxy(runtime, names, owner, token, fronting, (started) => {
+          proxy = started;
+        });
+      }
+      return {
+        launch: {
+          command: runtime,
+          args: argsWith(proxyAddress),
+          stdin: launch.stdin,
+          cwd: launch.cwd,
+          env: workerEnv,
+        },
+        teardown,
+      };
+    } catch (error) {
+      // a proxy that started (and holds the credential) never outlives a run that did not
+      await teardown();
+      throw error;
+    }
+  }
+
+  /**
+   * How a vendor session reaches its model: `undefined` for a run of the target's code or with
+   * `egress: none`. A vendor that cannot be fronted, or whose credential the factory does not
+   * hold, refuses the run.
+   */
+  #frontingOf(
+    scope: SandboxScope,
+  ):
+    | { readonly vendor: VendorFronting; readonly credential: string; readonly auth: string }
+    | undefined {
+    if (scope.vendor === undefined || !this.#proxied()) return undefined;
+    const vendor = VENDOR_FRONTING[scope.vendor];
+    if (vendor === undefined) {
+      throw this.#unavailable(
+        `${scope.vendor} cannot be pointed at a proxy that holds its credential: it does not run in a sandbox`,
+      );
+    }
+    const credential = credentialOf(vendor, this.deps.source);
+    if (credential === undefined) {
+      throw this.#unavailable(
+        `no credential for ${scope.vendor} in the factory's environment (one of ${vendor.credentials.map((entry) => entry.variable).join(", ")})`,
+      );
+    }
+    return { vendor, credential: credential.value, auth: credential.auth };
   }
 
   #proxied(): boolean {
@@ -199,10 +279,10 @@ export class OciContainerSandbox implements SandboxBackend {
     throw this.#unavailable(`no ${wanted.join(" or ")} on PATH`);
   }
 
-  /** The runtime client's environment: what it needs to reach its engine, plus the credentials passed by name. */
-  #clientEnv(credentials: readonly string[]): Record<string, string> {
+  /** The runtime client's environment: what it needs to reach its engine, plus `extra`. */
+  #clientEnv(extra: Readonly<Record<string, string>>): Record<string, string> {
     const env: Record<string, string> = {};
-    for (const key of [...CLIENT_VARIABLES, ...credentials]) {
+    for (const key of CLIENT_VARIABLES) {
       const value = this.deps.source[key];
       if (value !== undefined) env[key] = value;
     }
@@ -210,51 +290,91 @@ export class OciContainerSandbox implements SandboxBackend {
       .split(":")
       .filter((entry) => entry.startsWith("/"))
       .join(":");
-    return env;
+    return { ...env, ...extra };
   }
 
-  /** Creates the internal network and the proxy, waits until it listens: its address there. */
+  /** The id of a present image (never pulled): what runs is the image that was checked. */
+  async #imageId(
+    runtime: string,
+    env: Readonly<Record<string, string>>,
+    image: string,
+  ): Promise<string> {
+    const inspected = await this.deps.run(
+      runtime,
+      ["image", "inspect", "--format", "{{.Id}}", image],
+      env,
+      COMMAND_MS,
+    );
+    const id = inspected.stdout.trim();
+    if (inspected.exitCode !== 0 || inspected.timedOut || !/^sha256:[0-9a-f]{64}$/u.test(id)) {
+      throw this.#unavailable(`the image "${image}" is not present (pull or build it first)`);
+    }
+    return id;
+  }
+
+  /** Creates the internal network and starts the model proxy: its handle and address there. */
   async #startProxy(
     runtime: string,
     names: SessionNames,
-    env: Readonly<Record<string, string>>,
-    allowHosts: readonly string[],
+    owner: string,
+    token: string,
+    fronting: {
+      readonly vendor: VendorFronting;
+      readonly credential: string;
+      readonly auth: string;
+    },
+    onStarted: (proxy: SandboxProcess) => void,
   ): Promise<string> {
+    const env = this.#clientEnv({});
+    const proxyImage = await this.#imageId(runtime, env, this.settings.proxyImage);
     await this.#must(
       runtime,
-      ["network", "create", "--internal", ...ISOLATED_GATEWAY, names.network],
+      [
+        "network",
+        "create",
+        "--internal",
+        `--label=${OWNER_LABEL}=${owner}`,
+        ...ISOLATED_GATEWAY,
+        names.network,
+      ],
       env,
       "cannot create the internal network with an isolated gateway",
     );
-    await this.#must(
+    const proxy = (this.deps.start ?? hostSandboxProcess)(
       runtime,
       proxyRunArgs({
         names,
-        image: this.settings.proxyImage,
+        owner,
+        image: proxyImage,
         scriptPath: PROXY_SCRIPT,
-        allowHosts,
-        allowPrivate: this.settings.allowPrivateAddresses,
+        upstream: fronting.vendor.upstream,
+        routes: fronting.vendor.routes,
+        auth: fronting.auth,
       }),
-      env,
-      "cannot start the egress proxy",
+      // the token and the credential, by name: in the client's environment, on no command line
+      this.#clientEnv({
+        MODEL_PROXY_RUN_TOKEN: token,
+        MODEL_PROXY_CREDENTIAL: fronting.credential,
+      }),
     );
+    onStarted(proxy);
+    try {
+      const ready = await withDeadline(proxy.firstLine, this.deps.clock, PROXY_READY_MS);
+      if (!ready.includes('"ready":true')) {
+        throw this.#unavailable(`the model proxy did not start: ${ready.slice(0, 300)}`);
+      }
+    } catch (error) {
+      if (error instanceof FactorySandboxUnavailableError) throw error;
+      throw this.#unavailable(
+        `the model proxy did not start: ${error instanceof Error ? error.message : "?"}`,
+      );
+    }
     await this.#must(
       runtime,
       ["network", "connect", names.network, names.proxy],
       env,
-      "cannot attach the egress proxy",
+      "cannot attach the model proxy",
     );
-    const deadline = this.deps.clock.monotonicNow() + PROXY_READY_MS;
-    for (;;) {
-      const logs = await this.deps.run(runtime, ["logs", names.proxy], env, COMMAND_MS);
-      if (logs.exitCode === 0 && logs.stdout.includes('"ready":true')) break;
-      if (this.deps.clock.monotonicNow() >= deadline) {
-        throw this.#unavailable(
-          `the egress proxy did not start: ${(logs.stderr + logs.stdout).trim().slice(-300)}`,
-        );
-      }
-      await this.deps.clock.sleep(ms(POLL_MS));
-    }
     const inspected = await this.#must(
       runtime,
       [
@@ -264,11 +384,11 @@ export class OciContainerSandbox implements SandboxBackend {
         names.proxy,
       ],
       env,
-      "cannot find the egress proxy's address",
+      "cannot find the model proxy's address",
     );
     const address = inspected.trim();
     if (!/^[0-9a-f:.]+$/u.test(address)) {
-      throw this.#unavailable(`the egress proxy has no address on ${names.network}: "${address}"`);
+      throw this.#unavailable(`the model proxy has no address on ${names.network}: "${address}"`);
     }
     return address;
   }
@@ -287,6 +407,53 @@ export class OciContainerSandbox implements SandboxBackend {
   }
 
   /**
+   * Removes the containers and networks of factories on this host that are gone (a crash, a
+   * kill): a run left running is never left running. One that cannot be removed refuses the run.
+   */
+  async #sweepStale(runtime: string, env: Readonly<Record<string, string>>): Promise<void> {
+    const listings: readonly [readonly string[], readonly string[]][] = [
+      [
+        [
+          "ps",
+          "--all",
+          "--filter",
+          `label=${OWNER_LABEL}`,
+          "--format",
+          `{{.Names}}\t{{.Label "${OWNER_LABEL}"}}`,
+        ],
+        ["rm", "--force"],
+      ],
+      [
+        [
+          "network",
+          "ls",
+          "--filter",
+          `label=${OWNER_LABEL}`,
+          "--format",
+          `{{.Name}}\t{{.Label "${OWNER_LABEL}"}}`,
+        ],
+        ["network", "rm"],
+      ],
+    ];
+    for (const [list, remove] of listings) {
+      const listed = await this.deps.run(runtime, list, env, COMMAND_MS);
+      if (listed.exitCode !== 0 || listed.timedOut) {
+        throw new ContainmentError(
+          `cannot list the cage's leftovers: ${listed.stderr.trim().slice(0, 200)}`,
+        );
+      }
+      for (const line of listed.stdout.split("\n")) {
+        const [name = "", owner = ""] = line.trim().split("\t");
+        if (name === "" || ownerAlive(owner) !== false) continue;
+        const removed = await this.deps.run(runtime, [...remove, name], env, COMMAND_MS);
+        if (removed.exitCode !== 0 && !/no such|not found/iu.test(removed.stderr)) {
+          throw new ContainmentError(`cannot remove ${name}, left by a factory that is gone`);
+        }
+      }
+    }
+  }
+
+  /**
    * Removes the run's containers (and network), then lists them: the listing, not the removal's
    * exit code, says whether they are gone. Anything still listed, or a listing that fails, fails
    * the run closed.
@@ -299,8 +466,9 @@ export class OciContainerSandbox implements SandboxBackend {
   ): Promise<void> {
     const containers = proxied ? [names.worker, names.proxy] : [names.worker];
     const problems: string[] = [];
-    for (const name of containers)
+    for (const name of containers) {
       await this.deps.run(runtime, ["rm", "--force", name], env, COMMAND_MS);
+    }
     if (proxied) await this.deps.run(runtime, ["network", "rm", names.network], env, COMMAND_MS);
     const listings: [string[], readonly string[]][] = [
       [["ps", "--all", "--no-trunc", "--format", "{{.Names}}"], containers],
@@ -335,6 +503,20 @@ export class OciContainerSandbox implements SandboxBackend {
 
   #unavailable(reason: string): FactorySandboxUnavailableError {
     return new FactorySandboxUnavailableError(IsolationMode.Container, reason);
+  }
+}
+
+/** `promise`, or a rejection after `ms` on the application's clock. */
+async function withDeadline<T>(promise: Promise<T>, clock: Clock, timeoutMs: number): Promise<T> {
+  const stop = new AbortController();
+  const timeout = clock.sleep(ms(timeoutMs), stop.signal).then(() => {
+    throw new Error(`no answer in ${String(timeoutMs)} ms`);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    stop.abort();
+    timeout.catch(() => undefined);
   }
 }
 
