@@ -13,7 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Actions are pinned by commit SHA. The sandbox integration jobs come with the cage PRs (#13, #14).
+  # Actions are pinned by commit SHA. The sandbox integration jobs (container, bwrap) are added by
+  # the PRs that bring the sandboxes and their tests: #13 (container) and #14 (OS sandbox).
   # The factory runs on @agboss/core and checks itself with @agboss/cli at the commit or release
   # .agboss-version.json pins: packed once here, installed by every job below.
   framework:

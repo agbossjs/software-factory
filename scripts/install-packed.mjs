@@ -18,7 +18,7 @@ import { rangeInstallArguments } from "./npm-before.mjs";
 
 /** The install's arguments: no lockfile written, no release younger than the minimum age. */
 // no lifecycle scripts: what the tarballs' dependency tree runs at install is nobody's review
-// (agboss check --sync-only, this package's own postinstall, runs in `npm run check`)
+// (this package's own postinstall, agboss check --sync-only, is run as a CI step of its own)
 export const packedInstallArguments = (env = process.env, now = new Date()) =>
   rangeInstallArguments(
     ["--no-package-lock", "--no-audit", "--no-fund", "--ignore-scripts"],
