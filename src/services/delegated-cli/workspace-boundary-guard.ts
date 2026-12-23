@@ -43,6 +43,8 @@ export class WorkspaceBoundaryGuard {
     private readonly reads: GitWorktreeReadPort,
     private readonly writes: GitWorktreeWritePort,
     private readonly policy: BoundaryPolicy,
+    /** macOS `os-sandbox`: a revert discards (an escaped process may race git's walk). */
+    private readonly discardOnRevert = false,
   ) {}
 
   /** Records HEAD; a worktree that is not clean cannot be told apart from the session's work, so it is refused. */
@@ -152,8 +154,14 @@ export class WorkspaceBoundaryGuard {
     return this.writes.discardTampered(snapshot.worktree);
   }
 
-  /** Puts the worktree back to the snapshot. */
+  /**
+   * Puts the worktree back to the snapshot. Under macOS `os-sandbox` it is discarded instead: a process
+   * that escaped `os-sandbox` may still swap a directory for a link while git resets and cleans in
+   * place (git walks by path); the removal is quarantined and sandboxed. Every revert is followed
+   * by a refusal and the execution's undo, so nothing that was kept is lost.
+   */
   revert(snapshot: WorkspaceSnapshot): Promise<void> {
+    if (this.discardOnRevert) return this.writes.discardTampered(snapshot.worktree);
     return this.writes.revert(snapshot.worktree, snapshot.head);
   }
 }

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -9,7 +10,12 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { removeTree, type RemovalDeps } from "../../../src/services/git/remove-tree.js";
+import {
+  liveMarkerOf,
+  removeTree,
+  withLiveMarker,
+  type RemovalDeps,
+} from "../../../src/services/git/remove-tree.js";
 import { scratchDir } from "../../support/git-fixture.js";
 
 describe("removing a tree that someone may change while it goes", () => {
@@ -61,37 +67,11 @@ describe("a removal proven safe first", () => {
     return { base, root };
   };
 
-  it("a process still alive in it: nothing removed, the quarantine kept and named", async () => {
-    const { base, root } = tree();
-    const deps: RemovalDeps = {
-      platform: "linux",
-      alive: () => Promise.resolve(true),
-      run: () => Promise.reject(new Error("no command may run")),
-    };
-    const error = (await removeTree(root, { deps }).catch((caught: unknown) => caught)) as Error;
-    expect(error.message).toContain("still holds");
-    const [quarantine] = readdirSync(base);
-    expect(error.message).toContain(String(quarantine));
-    expect(existsSync(join(base, String(quarantine), "worktree/inner/a.txt"))).toBe(true);
-  });
-
-  it("no proof either way (lsof failed): nothing removed", async () => {
-    const { base, root } = tree();
-    const deps: RemovalDeps = {
-      platform: "linux",
-      alive: () => Promise.resolve(undefined),
-      run: () => Promise.reject(new Error("no command may run")),
-    };
-    await expect(removeTree(root, { deps })).rejects.toThrow(/no proof/u);
-    expect(readdirSync(base)).toHaveLength(1);
-  });
-
   it("on macOS the removal runs under sandbox-exec, writing in the quarantine only", async () => {
     const { base, root } = tree();
     const calls: (readonly string[])[] = [];
     const deps: RemovalDeps = {
       platform: "darwin",
-      alive: () => Promise.resolve(false),
       run: (command, args) => {
         calls.push([command, ...args]);
         // stands in for the sandboxed rm: the test's own removal
@@ -100,16 +80,62 @@ describe("a removal proven safe first", () => {
       },
     };
     await removeTree(root, { deps });
-    expect(calls.map((call) => call[0])).toEqual([
-      "/usr/bin/sandbox-exec",
-      "/usr/bin/sandbox-exec",
-    ]);
+    expect(new Set(calls.map((call) => call[0]))).toEqual(new Set(["/usr/bin/sandbox-exec"]));
     const quarantine = String(calls[0]?.at(-1));
     for (const call of calls) {
       expect(call[2]).toContain("(deny file-write*)");
       expect(call[2]).toContain(`(allow file-write* (subpath ${JSON.stringify(quarantine)}))`);
     }
-    expect(calls.map((call) => call[3])).toEqual(["/bin/chmod", "/bin/rm"]);
+    // flags a session set (uchg, uappnd) are cleared first: they would stop the removal
+    expect(calls.map((call) => call[3])).toEqual([
+      "/bin/chmod",
+      "/usr/bin/chflags",
+      "/bin/chmod",
+      "/bin/rm",
+    ]);
+    expect(readdirSync(base)).toEqual([]);
+  });
+});
+
+describe.skipIf(process.platform !== "darwin")("the macOS removal for real (sandbox-exec)", () => {
+  it("a link to a canary outside, swapped in for a directory: the canary survives", async () => {
+    const base = scratchDir("sf-rm-");
+    const canary = join(scratchDir("sf-canary-"), "keep");
+    mkdirSync(canary);
+    writeFileSync(join(canary, "keep.txt"), "mine");
+    const root = join(base, "worktree");
+    mkdirSync(join(root, "a"), { recursive: true });
+    symlinkSync(canary, join(root, "src"));
+    await removeTree(root);
+    expect(readdirSync(canary)).toEqual(["keep.txt"]);
+    expect(readdirSync(base)).toEqual([]);
+  });
+});
+
+describe("the live marker of a run", () => {
+  it("is there while the run is, gone once it is over, kept when its end was not proven", async () => {
+    const root = join(scratchDir("sf-live-"), "exec-1");
+    mkdirSync(root);
+    let during = false;
+    await withLiveMarker(root, () => {
+      during = existsSync(liveMarkerOf(root));
+      return Promise.resolve();
+    });
+    expect(during).toBe(true);
+    expect(existsSync(liveMarkerOf(root))).toBe(false);
+    await expect(
+      withLiveMarker(root, () => Promise.reject(new Error("teardown failed"))),
+    ).rejects.toThrow("teardown failed");
+    expect(existsSync(liveMarkerOf(root))).toBe(true);
+  });
+
+  it("a file a session made immutable (chflags uchg) still goes", async () => {
+    const base = scratchDir("sf-rm-");
+    const root = join(base, "worktree");
+    mkdirSync(join(root, "a"), { recursive: true });
+    writeFileSync(join(root, "a/locked.txt"), "x");
+    execFileSync("/usr/bin/chflags", ["uchg", join(root, "a/locked.txt")]);
+    await removeTree(root);
     expect(readdirSync(base)).toEqual([]);
   });
 });

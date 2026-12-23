@@ -70,6 +70,9 @@ export abstract class GitWorktreeWritePort {
   /** Removes a worktree whose git metadata cannot be trusted, without running git. */
   abstract discardTampered(worktree: WorktreeRef): Promise<void>;
 
+  /** Removes the quarantines earlier removals kept, but none whose run may be live; gives those kept. */
+  abstract sweepQuarantines(): Promise<readonly string[]>;
+
   /** Puts the worktree back to `head`: tracked, untracked and ignored files, nested repositories and `.git` entries alike. */
   abstract revert(worktree: WorktreeRef, head: string): Promise<void>;
 }
