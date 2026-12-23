@@ -26,6 +26,9 @@ export function sanitizedGitEnv(source: NodeJS.ProcessEnv): Record<string, strin
   env["GIT_ATTR_NOSYSTEM"] = "1";
   env["GIT_TERMINAL_PROMPT"] = "0";
   env["GIT_OPTIONAL_LOCKS"] = "0";
+  // a replace ref or a graft would make git show other objects than the ones that are there
+  env["GIT_NO_REPLACE_OBJECTS"] = "1";
+  env["GIT_GRAFT_FILE"] = "/dev/null";
   return env;
 }
 
@@ -54,17 +57,30 @@ export const SAFE_GIT_OPTIONS: readonly string[] = [
 /** Flags of every `git diff` the factory runs: no external diff program, no textconv filter. */
 export const SAFE_DIFF_FLAGS: readonly string[] = ["--no-ext-diff", "--no-textconv"];
 
-/** Runs `git <args>` in `cwd` and gives its stdout; a failure is a `GitCommandError`. */
-export function runGit(cwd: string, args: readonly string[]): Promise<string> {
+/**
+ * Runs `git <args>` in `cwd` and gives its stdout; a failure is a `GitCommandError`. `input`, when
+ * given, is written to git's stdin (and stdin is closed), so git parses bytes the caller already
+ * holds instead of opening a path again.
+ */
+export function runGit(cwd: string, args: readonly string[], input?: Buffer): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(
+    // git that stopped reading before the end has not parsed all the bytes: fail closed
+    let stdinError: Error | undefined;
+    const child = execFile(
       "git",
       [...SAFE_GIT_OPTIONS, ...args],
       { cwd, env: sanitizedGitEnv(process.env), maxBuffer: 64 * 1024 * 1024, encoding: "utf8" },
       (error, stdout, stderr) => {
-        if (error === null) resolve(stdout);
+        if (stdinError !== undefined) reject(new GitCommandError(args, stdinError.message));
+        else if (error === null) resolve(stdout);
         else reject(new GitCommandError(args, stderr === "" ? error.message : stderr));
       },
     );
+    if (input !== undefined) {
+      child.stdin?.on("error", (cause: Error) => {
+        stdinError = cause;
+      });
+      child.stdin?.end(input);
+    }
   });
 }
