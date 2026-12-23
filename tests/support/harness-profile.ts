@@ -10,6 +10,10 @@ export const harnessProfileText = (isolation: IsolationMode): string =>
     "name: harness",
     "acknowledgeVendorTermsRisk: true",
     `isolation: ${isolation}`,
+    // podman, never present where the tests run locally: a container run fails closed there
+    ...(isolation === IsolationMode.Container
+      ? ["container: { image: factory-cli:test, runtime: podman }"]
+      : []),
     "roles:",
     `  planner: { mode: controlled-api, model: a, ${ROLE} }`,
     `  implementer: { mode: delegated-cli, delegatedCli: claude, model: sonnet, ${ROLE} }`,

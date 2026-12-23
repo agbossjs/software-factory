@@ -38,11 +38,11 @@ export interface ProjectRun {
  * had is a `FactorySandboxUnavailableError`, never a host run.
  */
 export async function runProjectCode(
-  profile: Pick<FactoryProfile, "isolation">,
+  profile: Pick<FactoryProfile, "isolation" | "container">,
   run: ProjectRun,
   clock: Clock,
 ): Promise<BoundedRun> {
-  const sandbox = sandboxFor(profile);
+  const sandbox = sandboxFor(profile, { clock, source: process.env });
   await sandbox.ensureAvailable();
   const prepared = await sandbox.prepare(
     { command: run.command, args: run.args, stdin: "", cwd: run.cwd, env: childEnvOf(process.env) },

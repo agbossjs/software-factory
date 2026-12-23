@@ -1,4 +1,5 @@
 import { InvalidProfileError, VendorTermsNotAcknowledgedError } from "../errors/factory-errors.js";
+import { containerOf } from "./validate-container.js";
 import {
   ConcurrencyStrategy,
   DelegatedCliKind,
@@ -6,6 +7,7 @@ import {
   IsolationMode,
   NodeAutonomyMode,
   VENDOR_TERMS_URLS,
+  type ContainerSettings,
   type FactoryProfile,
   type FactoryRole,
   type RoleConfig,
@@ -96,7 +98,7 @@ export const usesSubscriptionCli = (profile: FactoryProfile): boolean =>
 export function validateProfile(raw: unknown): FactoryProfile {
   if (!isRecord(raw)) throw new InvalidProfileError(["the profile is not a mapping"]);
   const issues: string[] = [];
-  const { name, acknowledgeVendorTermsRisk, concurrency, isolation } = raw;
+  const { name, acknowledgeVendorTermsRisk, concurrency, isolation, container: containerRaw } = raw;
   if (typeof name !== "string" || name.trim() === "") issues.push("name is empty");
   if (acknowledgeVendorTermsRisk !== undefined && typeof acknowledgeVendorTermsRisk !== "boolean") {
     issues.push("acknowledgeVendorTermsRisk must be true or false");
@@ -131,6 +133,14 @@ export function validateProfile(raw: unknown): FactoryProfile {
       "acceptanceReviewer runs as the same session identity as implementer (separation of duties)",
     );
   }
+  const mode = (isolation as IsolationMode | undefined) ?? IsolationMode.Container;
+  let container: ContainerSettings | undefined;
+  if (mode === IsolationMode.Container) {
+    // every run of the target's code goes into the container: no image, no start
+    container = containerOf(containerRaw, issues);
+  } else if (containerRaw !== undefined) {
+    issues.push(`container is only for isolation: ${IsolationMode.Container}`);
+  }
   if (issues.length > 0) throw new InvalidProfileError(issues);
 
   const profile: FactoryProfile = {
@@ -138,7 +148,8 @@ export function validateProfile(raw: unknown): FactoryProfile {
     acknowledgeVendorTermsRisk: acknowledgeVendorTermsRisk === true,
     concurrency:
       (concurrency as ConcurrencyStrategy | undefined) ?? ConcurrencyStrategy.SerialPerRepo,
-    isolation: (isolation as IsolationMode | undefined) ?? IsolationMode.Container,
+    isolation: mode,
+    ...(container === undefined ? {} : { container }),
     roles: roles as Record<FactoryRole, RoleConfig>,
   };
   if (Object.values(profile.roles).some(usesRiskyCli) && !profile.acknowledgeVendorTermsRisk) {

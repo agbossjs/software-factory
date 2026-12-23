@@ -1,4 +1,4 @@
-import { Clock, Injectable, Logger, LogLevel } from "@agboss/core";
+import { AllowAmbientEffects, Clock, Injectable, Logger, LogLevel } from "@agboss/core";
 import { IsolationMode } from "../../config/factory-config.js";
 import { VENDOR_TERMS_URLS, usesSubscriptionCli } from "../../config/validate-profile.js";
 import { UNISOLATED_HOST_MODE } from "../delegated-cli/sandbox/host-post-check-sandbox.js";
@@ -14,6 +14,9 @@ import { FactoryProfileService } from "./factory-profile.service.js";
  * subscription CLI in use are logged.
  */
 @Injectable({ deps: [FactoryProfileService, Logger, Clock], effect: "reads" })
+@AllowAmbientEffects({
+  reason: "asks the sandbox program (docker / podman, bwrap, sandbox-exec) whether it works here",
+})
 export class FactoryStartupService {
   constructor(
     private readonly profiles: FactoryProfileService,
@@ -24,7 +27,7 @@ export class FactoryStartupService {
   async onStart(): Promise<void> {
     const profile = await this.profiles.current();
     // every run of the target's code (a session, agboss check, npm test) goes through the sandbox
-    await sandboxFor(profile).ensureAvailable();
+    await sandboxFor(profile, { clock: this.clock, source: process.env }).ensureAvailable();
     if (profile.isolation === IsolationMode.HostPostCheck) {
       this.logger.write({
         level: LogLevel.Warn,

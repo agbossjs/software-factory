@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   DelegatedCliKind,
   FACTORY_ROLES,
+  ContainerEgress,
   IsolationMode,
   NodeAutonomyMode,
 } from "../../src/config/factory-config.js";
@@ -30,6 +31,7 @@ const textOf = (name: string): string =>
 const role = { mode: "controlled-api", model: "m", maxUsd: 1, maxTokens: 100, timeoutSeconds: 60 };
 const base = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
   name: "p",
+  container: { image: "factory-cli:1" },
   roles: Object.fromEntries(FACTORY_ROLES.map((r) => [r, { ...role, model: `${r}-model` }])),
   ...over,
 });
@@ -141,9 +143,85 @@ describe("the shipped profiles", () => {
   });
 });
 
+describe("the container settings of a profile", () => {
+  const delegated = (over: Record<string, unknown>): Record<string, unknown> => ({
+    ...withRole("implementer", { mode: "delegated-cli", delegatedCli: "claude", model: "sonnet" }),
+    acknowledgeVendorTermsRisk: true,
+    ...over,
+  });
+
+  it("are required under the default isolation (the target's code runs there), and defaulted strictly", () => {
+    expect(issuesOf(delegated({ container: undefined }))).toContain(
+      "container must be a mapping with at least an image",
+    );
+    expect(issuesOf(base({ container: undefined }))).toContain(
+      "container must be a mapping with at least an image",
+    );
+    const profile = validateProfile(delegated({ container: { image: "factory-cli:1" } }));
+    expect(profile.isolation).toBe(IsolationMode.Container);
+    expect(profile.container).toEqual({
+      image: "factory-cli:1",
+      egress: ContainerEgress.Proxy,
+      allowHosts: [],
+      allowPrivateAddresses: false,
+      proxyImage: "node:24-alpine",
+    });
+  });
+
+  it("take the offline mode and extra hosts as written", () => {
+    const profile = validateProfile(
+      delegated({
+        container: {
+          image: "factory-cli:1",
+          runtime: "podman",
+          egress: "none",
+          allowHosts: ["*.example.com", "proxy.corp.test"],
+        },
+      }),
+    );
+    expect(profile.container).toMatchObject({
+      runtime: "podman",
+      egress: ContainerEgress.None,
+      allowHosts: ["*.example.com", "proxy.corp.test"],
+    });
+  });
+
+  it.each([
+    [
+      { image: "--privileged" },
+      "container.image must be an image reference (the image that holds the vendor CLI)",
+    ],
+    [
+      { image: "a b" },
+      "container.image must be an image reference (the image that holds the vendor CLI)",
+    ],
+    [{ image: "x", egress: "open" }, "container.egress must be one of proxy, none"],
+    [{ image: "x", runtime: "lxc" }, "container.runtime must be one of docker, podman"],
+    [{ image: "x", allowHosts: "a.test" }, "container.allowHosts must be a list of hosts"],
+    [
+      { image: "x", allowHosts: ["https://a.test"] },
+      'container.allowHosts: "https://a.test" is not a host name',
+    ],
+    [
+      { image: "x", allowPrivateAddresses: "yes" },
+      "container.allowPrivateAddresses must be true or false",
+    ],
+    [{ image: "x", mounts: ["/"] }, "container.mounts is not a container setting"],
+  ])("refuse %j", (container, issue) => {
+    expect(issuesOf(delegated({ container }))).toContain(issue);
+  });
+
+  it("are refused under another isolation", () => {
+    expect(
+      issuesOf(delegated({ isolation: "host-post-check", container: { image: "x" } })),
+    ).toContain("container is only for isolation: container");
+  });
+});
+
 describe("validateProfile", () => {
   it.each(Object.values(IsolationMode))("takes the isolation %s as written", (isolation) => {
-    expect(validateProfile(base({ isolation })).isolation).toBe(isolation);
+    const container = isolation === IsolationMode.Container ? { image: "x" } : undefined;
+    expect(validateProfile(base({ isolation, container })).isolation).toBe(isolation);
   });
 
   it("takes a complete profile and defaults only the concurrency and the isolation", () => {

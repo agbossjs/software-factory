@@ -27,6 +27,42 @@ export enum IsolationMode {
   HostPostCheck = "host-post-check",
 }
 
+/** How a session container reaches the network. */
+export enum ContainerEgress {
+  /**
+   * Through an allowlisting proxy in a container of its own: the session container sits on an
+   * internal network with no route out, and the proxy lets HTTPS through only to the vendor's model
+   * API hosts (and `allowHosts`). The default.
+   */
+  Proxy = "proxy",
+  /** No network at all (`--network=none`): for tests and offline runs. */
+  None = "none",
+}
+
+/** The OCI runtimes `IsolationMode.Container` can drive. */
+export enum ContainerRuntime {
+  Docker = "docker",
+  Podman = "podman",
+}
+
+/** The settings of `IsolationMode.Container` (the profile's `container:` mapping). */
+export interface ContainerSettings {
+  /** The runtime; default the first of `docker`, `podman` found on `PATH`. */
+  readonly runtime?: ContainerRuntime;
+  /** The image the vendor CLI runs in: it must hold the CLI under its own name (`claude`, `codex`, `agy`). */
+  readonly image: string;
+  readonly egress: ContainerEgress;
+  /** Hosts the proxy lets through besides the vendor's own model API hosts. */
+  readonly allowHosts: readonly string[];
+  /** Lets the proxy reach private, loopback and link-local addresses: off unless said. */
+  readonly allowPrivateAddresses: boolean;
+  /** The image the egress proxy runs on (a stock Node image). */
+  readonly proxyImage: string;
+}
+
+/** The proxy's image when the profile names none. */
+export const DEFAULT_PROXY_IMAGE = "node:24-alpine";
+
 /** How the factory spreads parallel work over one repository. */
 export enum ConcurrencyStrategy {
   SerialPerRepo = "serial-per-repo",
@@ -72,6 +108,8 @@ export interface FactoryProfile {
   readonly concurrency: ConcurrencyStrategy;
   /** Where every delegated session of this profile runs; default `IsolationMode.Container`. */
   readonly isolation: IsolationMode;
+  /** The container's settings; present exactly when `isolation` is `IsolationMode.Container`. */
+  readonly container?: ContainerSettings;
   readonly roles: Readonly<Record<FactoryRole, RoleConfig>>;
 }
 
