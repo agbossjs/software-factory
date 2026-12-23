@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   DelegatedCliKind,
   FACTORY_ROLES,
+  IsolationMode,
   NodeAutonomyMode,
 } from "../../src/config/factory-config.js";
 import { profileFromYaml } from "../../src/config/profile-file.js";
@@ -141,9 +142,15 @@ describe("the shipped profiles", () => {
 });
 
 describe("validateProfile", () => {
-  it("takes a complete profile and defaults only the concurrency", () => {
+  it.each(Object.values(IsolationMode))("takes the isolation %s as written", (isolation) => {
+    expect(validateProfile(base({ isolation })).isolation).toBe(isolation);
+  });
+
+  it("takes a complete profile and defaults only the concurrency and the isolation", () => {
     const profile = validateProfile(base());
     expect(profile.concurrency).toBe("serial-per-repo");
+    // a profile that says nothing gets the strongest cage, never the host
+    expect(profile.isolation).toBe(IsolationMode.Container);
     expect(profile.acknowledgeVendorTermsRisk).toBe(false);
     expect(profile.roles.planner.model).toBe("planner-model");
   });
@@ -164,6 +171,16 @@ describe("validateProfile", () => {
       "roles.planner.mode is not a node mode",
     ],
     ["no model", withRole("planner", { model: "" }), "roles.planner.model is empty"],
+    [
+      "an unknown isolation",
+      base({ isolation: "none" }),
+      "isolation must be one of container, os-sandbox, host-post-check",
+    ],
+    [
+      "an isolation of the wrong case",
+      base({ isolation: "Container" }),
+      "isolation must be one of container, os-sandbox, host-post-check",
+    ],
     [
       "a zero USD ceiling",
       withRole("planner", { maxUsd: 0 }),

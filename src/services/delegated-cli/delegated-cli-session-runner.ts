@@ -8,24 +8,28 @@ import {
   type InferEnv,
 } from "@agboss/core";
 import { ms } from "@agboss/core/units";
-import { DelegatedCliKind } from "../../config/factory-config.js";
+import { DelegatedCliKind, IsolationMode } from "../../config/factory-config.js";
 import type { ExitReportDto } from "../../dto/exit-report.dto.js";
 import type { SessionDigestDto, TerminatedReason } from "../../dto/session-digest.dto.js";
 import { factoryEnv } from "../../environments/factory.env.js";
 import {
   BoundaryViolationError,
   ContainmentError,
+  FactorySandboxUnavailableError,
   SessionTerminatedError,
 } from "../../errors/factory-errors.js";
 import { AgbossCliReadPort } from "../agboss-cli/agboss-cli.ports.js";
 import { GitWorktreeReadPort, GitWorktreeWritePort } from "../git/git-worktree.ports.js";
 import { HeavySlotService } from "../heavy-slot/heavy-slot.service.js";
+import { FactoryProfileService } from "../profile/factory-profile.service.js";
 import type { BoundaryPolicy } from "../workspace/boundary-policy.js";
 import { openHolders } from "../process/open-holders.js";
 import { launchOf } from "./cli-launch.js";
 import { extractExitReport } from "./exit-report.js";
 import { buildSessionPrompt } from "./prompt.js";
 import type { SessionLimits } from "./session-meter.js";
+import { UNISOLATED_HOST_MODE } from "./sandbox/host-post-check-sandbox.js";
+import { sandboxFor } from "./sandbox/sandbox-for.js";
 import { runSession, type SessionOutcome } from "./spawn-session.js";
 import { parserFor } from "./stream-parsers/index.js";
 import { insideOf, WorkspaceBoundaryGuard, writesOutside } from "./workspace-boundary-guard.js";
@@ -33,6 +37,8 @@ import { insideOf, WorkspaceBoundaryGuard, writesOutside } from "./workspace-bou
 export interface DelegatedSessionRequest {
   readonly cli: DelegatedCliKind;
   readonly model: string | undefined;
+  /** Where the session runs; a mode that cannot be had here refuses the session, never downgrades. */
+  readonly isolation: IsolationMode;
   readonly task: string;
   readonly worktreePath: string;
   readonly policy: BoundaryPolicy;
@@ -82,6 +88,7 @@ function digestOf(
     GitWorktreeWritePort,
     AgbossCliReadPort,
     HeavySlotService,
+    FactoryProfileService,
     Clock,
     Logger,
     factoryEnv,
@@ -97,12 +104,31 @@ export class DelegatedCliSessionRunner {
     private readonly gitWrites: GitWorktreeWritePort,
     private readonly agboss: AgbossCliReadPort,
     private readonly slots: HeavySlotService,
+    private readonly profiles: FactoryProfileService,
     private readonly clock: Clock,
     private readonly logger: Logger,
     private readonly settings: InferEnv<typeof factoryEnv>,
   ) {}
 
   async run(request: DelegatedSessionRequest): Promise<DelegatedSessionResult> {
+    // before anything is touched: no sandbox, no session
+    const profile = await this.profiles.current();
+    if (profile.isolation !== request.isolation) {
+      throw new FactorySandboxUnavailableError(
+        request.isolation,
+        `the profile now says isolation "${profile.isolation}": the execution was resolved under another one`,
+      );
+    }
+    const sandbox = sandboxFor(profile);
+    await sandbox.ensureAvailable();
+    if (sandbox.mode === IsolationMode.HostPostCheck) {
+      this.logger.write({
+        level: LogLevel.Warn,
+        code: UNISOLATED_HOST_MODE,
+        message: `[${UNISOLATED_HOST_MODE}] the ${request.cli} session runs on the host with no sandbox: it can read what this user can read; only the post-run check guards the worktree`,
+        time: this.clock.now(),
+      });
+    }
     const guard = new WorkspaceBoundaryGuard(this.gitReads, this.gitWrites, request.policy);
     const snapshot = await guard.snapshot(request.worktreePath);
     const launch = launchOf(
@@ -119,13 +145,23 @@ export class DelegatedCliSessionRunner {
       },
       process.env,
     );
-    const outcome = await runSession(
-      launch,
-      parserFor(request.cli),
-      request.limits,
-      this.clock,
-      request.signal,
-    );
+    const sandboxed = await sandbox.prepare(launch, {
+      worktreePath: request.worktreePath,
+      vendor: request.cli,
+      imageCommand: [request.cli],
+    });
+    let outcome: SessionOutcome;
+    try {
+      outcome = await runSession(
+        sandboxed.launch,
+        parserFor(request.cli),
+        request.limits,
+        this.clock,
+        request.signal,
+      );
+    } finally {
+      await sandboxed.teardown();
+    }
     await this.#contain(request.worktreePath);
     const inspection = await guard.inspect(snapshot);
     const outside = writesOutside(request.worktreePath, outcome.meter.touched);

@@ -49,9 +49,30 @@ describe("the factory refuses to start on a bad profile", () => {
   });
 
   const fine = testWith(SoftwareFactoryApplication, {
-    env: envWith(profile("acknowledgeVendorTermsRisk: true")),
+    env: envWith(profile("acknowledgeVendorTermsRisk: true\nisolation: host-post-check")),
   });
   fine("a profile that holds together starts", async ({ app }) => {
     await app.ready();
   });
+});
+
+describe("the factory refuses to start without the isolation its profile asks for", () => {
+  const unknownMode = testWith(SoftwareFactoryApplication, {
+    env: envWith(profile("acknowledgeVendorTermsRisk: true\nisolation: none")),
+  });
+  unknownMode("an isolation mode that does not exist", async ({ app }) => {
+    await expect(app.ready()).rejects.toThrow(/isolation must be one of/u);
+  });
+
+  // a profile that says nothing gets the default, Container; with no backend for it the start
+  // fails closed instead of running the sessions on the host
+  const defaulted = testWith(SoftwareFactoryApplication, {
+    env: envWith(profile("acknowledgeVendorTermsRisk: true")),
+  });
+  defaulted(
+    "the default container isolation, unavailable, is never downgraded",
+    async ({ app }) => {
+      await expect(app.ready()).rejects.toThrow(/isolation "container" is not available/u);
+    },
+  );
 });

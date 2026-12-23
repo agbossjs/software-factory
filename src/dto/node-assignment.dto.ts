@@ -1,5 +1,10 @@
 import { Enum, Float, Integer, Text } from "@agboss/core/dto";
-import { DelegatedCliKind, FACTORY_ROLES, NodeAutonomyMode } from "../config/factory-config.js";
+import {
+  DelegatedCliKind,
+  FACTORY_ROLES,
+  IsolationMode,
+  NodeAutonomyMode,
+} from "../config/factory-config.js";
 
 /** How one role runs in this execution: its profile entry, resolved once and kept in the history. */
 export class NodeAssignmentDto {
@@ -23,6 +28,9 @@ export class NodeAssignmentDto {
 
   @Float({ prompt: "the wall time ceiling of the node, seconds", min: 0 })
   timeoutSeconds!: number;
+
+  @Enum(IsolationMode, { prompt: "where a delegated session of the node runs" })
+  isolation!: IsolationMode;
 
   @Float({ prompt: "the silence after which a delegated session is killed, seconds", min: 0 })
   stallSeconds!: number;

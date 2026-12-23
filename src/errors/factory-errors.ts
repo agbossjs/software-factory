@@ -132,6 +132,23 @@ export class UnsupportedModeError extends FactoryErrorBase {
   }
 }
 
+/**
+ * The isolation the profile asks for cannot be had on this machine: its sandbox program
+ * (`docker` / `podman`, `bwrap`, `sandbox-exec`) is missing or does not work. The factory never
+ * runs the session with less isolation instead.
+ */
+export class FactorySandboxUnavailableError extends FactoryErrorBase {
+  readonly code = "factory.sandbox-unavailable";
+  constructor(
+    readonly mode: string,
+    readonly reason: string,
+  ) {
+    super(
+      `isolation "${mode}" is not available: ${reason} (the factory does not fall back to less isolation)`,
+    );
+  }
+}
+
 /** A git command that failed. */
 export class GitCommandError extends FactoryErrorBase {
   readonly code = "factory.git-command-failed";
@@ -169,4 +186,5 @@ export const FactoryError = {
   UnsupportedMode: UnsupportedModeError,
   GitCommandFailed: GitCommandError,
   HeavySlotTimeout: HeavySlotTimeoutError,
+  SandboxUnavailable: FactorySandboxUnavailableError,
 } as const;

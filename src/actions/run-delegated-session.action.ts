@@ -42,6 +42,7 @@ export class RunDelegatedSessionAction implements ActionHandler<RunDelegatedSess
     const result = await this.runner.run({
       cli: assignment.delegatedCli,
       model: assignment.model,
+      isolation: assignment.isolation,
       task: input.task.task,
       worktreePath: input.worktree.worktreePath,
       policy: {

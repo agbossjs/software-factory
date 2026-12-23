@@ -3,6 +3,7 @@ import {
   ConcurrencyStrategy,
   DelegatedCliKind,
   FACTORY_ROLES,
+  IsolationMode,
   NodeAutonomyMode,
   VENDOR_TERMS_URLS,
   type FactoryProfile,
@@ -89,18 +90,22 @@ export const usesSubscriptionCli = (profile: FactoryProfile): boolean =>
 
 /**
  * Checks a parsed profile file and returns it typed; every problem at once, nothing defaulted
- * except `concurrency`. Fail closed: an unknown value is an error.
+ * except `concurrency` and `isolation` (to `IsolationMode.Container`: a profile that says nothing
+ * gets the strongest cage). Fail closed: an unknown value is an error.
  */
 export function validateProfile(raw: unknown): FactoryProfile {
   if (!isRecord(raw)) throw new InvalidProfileError(["the profile is not a mapping"]);
   const issues: string[] = [];
-  const { name, acknowledgeVendorTermsRisk, concurrency } = raw;
+  const { name, acknowledgeVendorTermsRisk, concurrency, isolation } = raw;
   if (typeof name !== "string" || name.trim() === "") issues.push("name is empty");
   if (acknowledgeVendorTermsRisk !== undefined && typeof acknowledgeVendorTermsRisk !== "boolean") {
     issues.push("acknowledgeVendorTermsRisk must be true or false");
   }
   if (concurrency !== undefined && !isMember(ConcurrencyStrategy, concurrency)) {
     issues.push("concurrency is not a known strategy");
+  }
+  if (isolation !== undefined && !isMember(IsolationMode, isolation)) {
+    issues.push(`isolation must be one of ${Object.values(IsolationMode).join(", ")}`);
   }
   const rolesRaw = raw["roles"];
   const roles: Partial<Record<FactoryRole, RoleConfig>> = {};
@@ -133,6 +138,7 @@ export function validateProfile(raw: unknown): FactoryProfile {
     acknowledgeVendorTermsRisk: acknowledgeVendorTermsRisk === true,
     concurrency:
       (concurrency as ConcurrencyStrategy | undefined) ?? ConcurrencyStrategy.SerialPerRepo,
+    isolation: (isolation as IsolationMode | undefined) ?? IsolationMode.Container,
     roles: roles as Record<FactoryRole, RoleConfig>,
   };
   if (Object.values(profile.roles).some(usesRiskyCli) && !profile.acknowledgeVendorTermsRisk) {

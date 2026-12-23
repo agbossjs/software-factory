@@ -3,6 +3,10 @@
 name: codex-cli
 acknowledgeVendorTermsRisk: false
 concurrency: serial-per-repo
+# Where each delegated session runs: container (the default: docker or podman, only the worktree
+# mounted), os-sandbox (bwrap on Linux, sandbox-exec on macOS) or host-post-check (no sandbox, for
+# local development only). A mode this machine cannot provide stops the factory; it never falls back.
+isolation: container
 roles:
   planner:
     {

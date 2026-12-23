@@ -32,7 +32,8 @@ export function testProfiles(): string {
   for (const [name, body] of Object.entries(files)) {
     writeFileSync(
       join(dir, `${name}.profile.yaml`),
-      `name: ${name}\nacknowledgeVendorTermsRisk: true\nroles:\n${body}\n`,
+      // the fake CLI runs on the host: the tests opt out of isolation, as a developer's profile would
+      `name: ${name}\nacknowledgeVendorTermsRisk: true\nisolation: host-post-check\nroles:\n${body}\n`,
     );
   }
   return dir;
