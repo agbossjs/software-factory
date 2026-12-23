@@ -12,6 +12,8 @@ export interface SandboxScope {
   readonly worktreePath: string;
   /** The vendor whose model API the run may reach; unset: no network and no credential. */
   readonly vendor?: DelegatedCliKind;
+  /** The session's model as the profile names it: an exact id pins the model proxy to it. */
+  readonly model?: string;
   /**
    * The command line, by name, inside a container image (the host's executable path means
    * nothing there): `["claude"]`, `["npx", "--no-install", "agboss"]`, `["npm"]`. The launch's

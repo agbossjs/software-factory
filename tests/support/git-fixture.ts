@@ -50,7 +50,6 @@ export function makeRepo(files: Readonly<Record<string, string>>): RepoFixture {
   git(root, "init", "-q", "-b", "main");
   git(root, "config", "user.email", "factory@example.test");
   git(root, "config", "user.name", "Factory Test");
-  git(root, "config", "commit.gpgsign", "false");
   put(root, files);
   git(root, "add", "-A");
   git(root, "commit", "-q", "-m", "initial");

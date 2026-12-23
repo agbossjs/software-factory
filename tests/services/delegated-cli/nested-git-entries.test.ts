@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { IsolationMode } from "../../../src/config/factory-config.js";
@@ -24,13 +24,14 @@ async function worktree() {
     executionId: "exec-git",
   });
   const guard = new WorkspaceBoundaryGuard(service, service, POLICY);
-  return { service, guard, path: handle.worktreePath };
+  const ref = { worktreePath: handle.worktreePath, gitDir: handle.gitDir };
+  return { service, guard, path: handle.worktreePath, ref, handle };
 }
 
 describe("a .git entry below the worktree's root (git shows none of them)", () => {
   it("a link named .git is tampering: the worktree is lost, never mounted or reverted around", async () => {
-    const { guard, path } = await worktree();
-    const snapshot = await guard.snapshot(path);
+    const { guard, path, ref } = await worktree();
+    const snapshot = await guard.snapshot(ref);
     mkdirSync(join(path, "packages/app"), { recursive: true });
     symlinkSync(scratchDir("sf-home-"), join(path, "packages/app/.git"));
     const inspection = await guard.inspect(snapshot);
@@ -39,8 +40,8 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
   });
 
   it("a nested repository or a .GIT directory in another case is tampering: git is never asked", async () => {
-    const { guard, path } = await worktree();
-    const snapshot = await guard.snapshot(path);
+    const { guard, path, ref } = await worktree();
+    const snapshot = await guard.snapshot(ref);
     mkdirSync(join(path, "vendor/lib"), { recursive: true });
     git(join(path, "vendor/lib"), "init", "-q");
     mkdirSync(join(path, "src/.GIT"), { recursive: true });
@@ -54,8 +55,8 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
   });
 
   it("a nested repository's fsmonitor never runs: the inspection stops before git", async () => {
-    const { guard, path } = await worktree();
-    const snapshot = await guard.snapshot(path);
+    const { guard, path, ref } = await worktree();
+    const snapshot = await guard.snapshot(ref);
     const marker = join(scratchDir("sf-marker-"), "ran");
     mkdirSync(join(path, "nested"), { recursive: true });
     git(join(path, "nested"), "init", "-q");
@@ -68,7 +69,7 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
   });
 
   it("the revert removes nested repositories and .git entries without following a link", async () => {
-    const { service, path } = await worktree();
+    const { service, path, ref } = await worktree();
     const head = git(path, "rev-parse", "HEAD").trim();
     const outside = scratchDir("sf-outside-");
     writeFileSync(join(outside, "keep.txt"), "keep");
@@ -76,15 +77,15 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
     git(join(path, "vendor/lib"), "init", "-q");
     mkdirSync(join(path, "a"), { recursive: true });
     symlinkSync(outside, join(path, "a/.git"));
-    await service.revert(path, head);
+    await service.revert(ref, head);
     expect(existsSync(join(path, "vendor/lib"))).toBe(false);
     expect(existsSync(join(path, "a/.git"))).toBe(false);
     expect(existsSync(join(outside, "keep.txt"))).toBe(true);
   });
 
   it("a submodule entry the session added to the index is a violation", async () => {
-    const { guard, path } = await worktree();
-    const snapshot = await guard.snapshot(path);
+    const { guard, path, ref } = await worktree();
+    const snapshot = await guard.snapshot(ref);
     const head = git(path, "rev-parse", "HEAD").trim();
     git(path, "update-index", "--add", "--cacheinfo", `160000,${head},sub`);
     const inspection = await guard.inspect(snapshot);
@@ -102,8 +103,8 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
   }
 
   it("a submodule entry repointed to another commit is a violation", async () => {
-    const { guard, path, other } = await withSubmodule();
-    const snapshot = await guard.snapshot(path);
+    const { guard, path, ref, other } = await withSubmodule();
+    const snapshot = await guard.snapshot(ref);
     git(path, "update-index", "--cacheinfo", `160000,${other},sub`);
     expect((await guard.inspect(snapshot)).violations).toContain(
       "sub (a submodule entry added, repointed or removed)",
@@ -111,8 +112,8 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
   });
 
   it("a submodule entry removed is a violation", async () => {
-    const { guard, path } = await withSubmodule();
-    const snapshot = await guard.snapshot(path);
+    const { guard, path, ref } = await withSubmodule();
+    const snapshot = await guard.snapshot(ref);
     git(path, "rm", "-q", "--cached", "sub");
     expect((await guard.inspect(snapshot)).violations).toContain(
       "sub (a submodule entry added, repointed or removed)",
@@ -120,15 +121,15 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
   });
 
   it("a submodule entry named __proto__ is compared like any other", async () => {
-    const { guard, path, other } = await withSubmodule("__proto__");
-    const snapshot = await guard.snapshot(path);
+    const { guard, path, ref, other } = await withSubmodule("__proto__");
+    const snapshot = await guard.snapshot(ref);
     git(path, "update-index", "--cacheinfo", `160000,${other},__proto__`);
     git(path, "commit", "-q", "-m", "repoint");
     expect((await guard.inspect(snapshot)).violations).toContain(
       "__proto__ (a submodule entry added, repointed or removed)",
     );
     const again = await withSubmodule("__proto__");
-    const before = await again.guard.snapshot(again.path);
+    const before = await again.guard.snapshot(again.ref);
     git(again.path, "rm", "-q", "--cached", "__proto__");
     expect((await again.guard.inspect(before)).violations).toContain(
       "__proto__ (a submodule entry added, repointed or removed)",
@@ -136,8 +137,8 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
   });
 
   it("a repointed submodule committed, the index reset afterwards, is still a violation", async () => {
-    const { guard, path, other } = await withSubmodule();
-    const snapshot = await guard.snapshot(path);
+    const { guard, path, ref, other } = await withSubmodule();
+    const snapshot = await guard.snapshot(ref);
     git(path, "update-index", "--cacheinfo", `160000,${other},sub`);
     git(path, "commit", "-q", "-m", "repoint");
     git(path, "read-tree", snapshot.head);
@@ -147,16 +148,16 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
   });
 
   it("a worktree that already holds one is refused before the session", async () => {
-    const { guard, path } = await worktree();
+    const { guard, path, ref } = await worktree();
     mkdirSync(join(path, "deep"), { recursive: true });
     symlinkSync("/", join(path, "deep/.git"));
-    await expect(guard.snapshot(path)).rejects.toBeInstanceOf(InvalidTargetError);
+    await expect(guard.snapshot(ref)).rejects.toBeInstanceOf(InvalidTargetError);
   });
 });
 
 describe("the git config is checked before git is asked anything", () => {
   it("a clean filter never runs during the snapshot's status", async () => {
-    const { guard, path } = await worktree();
+    const { guard, path, ref } = await worktree();
     const marker = join(scratchDir("sf-marker-"), "ran");
     writeFileSync(join(path, ".gitattributes"), "*.txt filter=x\n");
     writeFileSync(join(path, "a.txt"), "changed\n");
@@ -164,8 +165,79 @@ describe("the git config is checked before git is asked anything", () => {
     writeFileSync(join(common, "config"), `[filter "x"]\n\tclean = touch ${marker}\n`, {
       flag: "a",
     });
-    await expect(guard.snapshot(path)).rejects.toBeInstanceOf(InvalidTargetError);
+    await expect(guard.snapshot(ref)).rejects.toBeInstanceOf(InvalidTargetError);
     expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe("a repository's config is checked before git checks anything out", () => {
+  it("a smudge filter never runs when the worktree is made", async () => {
+    const repo = standaloneRepo();
+    const marker = join(scratchDir("sf-marker-"), "ran");
+    writeFileSync(join(repo.root, ".gitattributes"), "*.ts filter=x\n");
+    git(repo.root, "add", ".gitattributes");
+    git(repo.root, "commit", "-q", "-m", "attributes");
+    writeFileSync(join(repo.root, ".git/config"), `[filter "x"]\n\tsmudge = touch ${marker}\n`, {
+      flag: "a",
+    });
+    const service = new GitWorktreeService(testSettings({ worktreeRoot: repo.worktreeRoot }));
+    await expect(
+      service.addWorktree({ repoPath: repo.root, baseBranch: "main", executionId: "exec-smudge" }),
+    ).rejects.toBeInstanceOf(InvalidTargetError);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("nor one placed in config.worktree (extensions.worktreeConfig)", async () => {
+    const repo = standaloneRepo();
+    const marker = join(scratchDir("sf-marker-"), "ran");
+    writeFileSync(join(repo.root, ".gitattributes"), "*.ts filter=x\n");
+    git(repo.root, "add", ".gitattributes");
+    git(repo.root, "commit", "-q", "-m", "attributes");
+    writeFileSync(join(repo.root, ".git/config"), "[extensions]\n\tworktreeConfig = true\n", {
+      flag: "a",
+    });
+    writeFileSync(
+      join(repo.root, ".git/config.worktree"),
+      `[filter "x"]\n\tsmudge = touch ${marker}\n`,
+    );
+    const service = new GitWorktreeService(testSettings({ worktreeRoot: repo.worktreeRoot }));
+    await expect(
+      service.addWorktree({ repoPath: repo.root, baseBranch: "main", executionId: "exec-wt" }),
+    ).rejects.toBeInstanceOf(InvalidTargetError);
+    expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe("host git never follows the worktree's .git pointer", () => {
+  it("a pointer forged to a gitdir of the session's making is not what git reads", async () => {
+    const { service, path, ref, handle } = await worktree();
+    const marker = join(scratchDir("sf-marker-"), "ran");
+    // a gitdir inside the worktree, with a clean filter, and the pointer turned to it
+    const forged = join(path, "src/fixtures/gd");
+    mkdirSync(forged, { recursive: true });
+    git(forged, "init", "-q", "--bare");
+    writeFileSync(
+      join(forged, "config"),
+      `[core]\n\tbare = false\n[filter "x"]\n\tclean = touch ${marker}\n`,
+      { flag: "a" },
+    );
+    mkdirSync(join(forged, "info"), { recursive: true });
+    writeFileSync(join(forged, "info/attributes"), "* filter=x\n");
+    writeFileSync(join(path, ".git"), `gitdir: ${forged}\n`);
+    writeFileSync(join(path, "src/app.ts"), "export const app = 2;\n");
+    await service.status(ref);
+    await service.diffNames(ref, "HEAD");
+    expect(existsSync(marker)).toBe(false);
+    // and the digest the factory recorded no longer matches: the pointer changed
+    expect(await service.metadataDigest(ref)).not.toBe(handle.metadataDigest);
+  });
+
+  it("the gitdir is the one git registered, not the pointer's", async () => {
+    const { handle, path } = await worktree();
+    expect(handle.gitDir).toMatch(/\/worktrees\/[^/]+$/u);
+    expect(git(path, "rev-parse", "--path-format=absolute", "--git-dir").trim()).toBe(
+      realpathSync(handle.gitDir),
+    );
   });
 });
 

@@ -477,8 +477,8 @@ describe("the delegated-cli cage: the closed git scope", () => {
   it("refuses a repository whose config names a program (filter, diff, fsmonitor, include)", async () => {
     const repo = standaloneRepo();
     appendFileSync(join(repo.root, ".git/config"), '[filter "x"]\n\tclean = touch /tmp/pwned\n');
-    const harness = await cageHarness(repo, finished);
-    await expect(harness.run()).rejects.toBeInstanceOf(InvalidTargetError);
+    // refused when the worktree is made: its digest is taken then
+    await expect(cageHarness(repo, finished)).rejects.toBeInstanceOf(InvalidTargetError);
   });
 
   it("notices a changed info/attributes", async () => {
@@ -508,7 +508,7 @@ describe("the delegated-cli cage: the closed git scope", () => {
       ]);
       await harness.run();
       await harness.git.preparePatch(
-        harness.worktreePath,
+        { worktreePath: harness.worktreePath, gitDir: harness.gitDir },
         git(harness.worktreePath, "rev-parse", "HEAD").trim(),
       );
       expect(existsSync(marker)).toBe(false);

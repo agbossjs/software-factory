@@ -1,5 +1,5 @@
 import { Workflow, onAction, onStart, toAction, toAgent, Ttl } from "@agboss/core";
-import { seconds } from "@agboss/core/units";
+import { days, seconds } from "@agboss/core/units";
 import { CollectResultAction } from "../../actions/collect-result.action.js";
 import { ResolveNodeAssignmentAction } from "../../actions/resolve-node-assignment.action.js";
 import { RunDelegatedSessionAction } from "../../actions/run-delegated-session.action.js";
@@ -31,6 +31,8 @@ import { CodingTaskWorkflowStart } from "./coding-task.workflow-start.js";
   name: "coding-task-workflow",
   version: "0.1.3",
   historyTtl: Ttl.Forever,
+  // a finished run's working state (checkpoints): a week to look into a failure; the history stays
+  runTtl: days(7),
   defaults: { actions: { timeout: seconds(120) } },
   flow: [
     onStart(CodingTaskWorkflowStart)
