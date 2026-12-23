@@ -1,5 +1,3 @@
-import { join } from "node:path";
-
 export interface BwrapSpec {
   readonly worktreePath: string;
   /** The user's HOMEs (the account's and `$HOME`): each replaced by an empty tmpfs. */
@@ -7,8 +5,15 @@ export interface BwrapSpec {
   /** Directories inside HOME the run must read: the vendor CLI's and node's installations. */
   readonly readOnlyPaths: readonly string[];
   readonly cwd: string;
-  /** The run may reach the network (a vendor session) or has none of its own. */
-  readonly network: boolean;
+  /** Its `.git` (checked: a plain file or directory where it stands), mounted read-only over it. */
+  readonly dotGit: string;
+  /**
+   * A vendor session's way to its model: the run's private directory holding the model proxy's
+   * Unix socket and the forwarder script, mounted read-only at `/run/factory`; the command is run
+   * through the forwarder. `undefined`: no way out at all.
+   */
+  readonly model:
+    { readonly runDir: string; readonly node: string; readonly port: number } | undefined;
   readonly command: string;
   readonly args: readonly string[];
   /** The fd bwrap reads its seccomp program from (`seccomp-filter.ts`). */
@@ -22,11 +27,26 @@ export const SANDBOX_HOME = "/tmp/home";
  * `bwrap …` of `IsolationMode.OsSandbox` on Linux: the root read-only, HOME, `/tmp` and `/run`
  * (sockets: the docker socket, the ssh agent, the session bus) replaced by empty tmpfs, the worktree
  * the only writable mount with its `.git` read-only over it; its own PID, IPC and UTS namespaces
- * (the whole tree dies with it), a new session (no terminal injection), and no network of its own
- * for a run of the target's code; a seccomp filter (no Unix socket, no io_uring) for every run:
- * a vendor session shares the host's network namespace, and with it the abstract Unix sockets.
+ * (the whole tree dies with it), a new session (no terminal injection), and a network namespace of
+ * its own with nothing but loopback: a vendor session reaches only the model proxy, through a Unix
+ * socket and a forwarder on 127.0.0.1; a seccomp filter refuses io_uring and the kernel keyring.
  */
+/** Where the run's private directory appears inside the sandbox. */
+export const FACTORY_RUN_DIR = "/run/factory";
+
 export function bwrapArgs(spec: BwrapSpec): string[] {
+  const command =
+    spec.model === undefined
+      ? [spec.command, ...spec.args]
+      : [
+          spec.model.node,
+          `${FACTORY_RUN_DIR}/forwarder.cjs`,
+          String(spec.model.port),
+          `${FACTORY_RUN_DIR}/model.sock`,
+          "--",
+          spec.command,
+          ...spec.args,
+        ];
   return [
     "--die-with-parent",
     "--new-session",
@@ -34,7 +54,8 @@ export function bwrapArgs(spec: BwrapSpec): string[] {
     "--unshare-ipc",
     "--unshare-uts",
     "--unshare-cgroup-try",
-    ...(spec.network ? [] : ["--unshare-net"]),
+    // every run: its own network namespace, loopback only (the host's abstract sockets stay out)
+    "--unshare-net",
     "--ro-bind",
     "/",
     "/",
@@ -45,27 +66,25 @@ export function bwrapArgs(spec: BwrapSpec): string[] {
     "--tmpfs",
     "/tmp",
     "--tmpfs",
+    "/var/tmp",
+    "--tmpfs",
     "/run",
-    // the resolver's stub lives under /run on systemd hosts: name resolution, nothing else
-    "--ro-bind-try",
-    "/run/systemd/resolve",
-    "/run/systemd/resolve",
     ...spec.homePaths.flatMap((path) => ["--tmpfs", path]),
     ...spec.readOnlyPaths.flatMap((path) => ["--ro-bind", path, path]),
+    ...(spec.model === undefined ? [] : ["--ro-bind", spec.model.runDir, FACTORY_RUN_DIR]),
     "--dir",
     SANDBOX_HOME,
     "--bind",
     spec.worktreePath,
     spec.worktreePath,
     "--ro-bind",
-    join(spec.worktreePath, ".git"),
-    join(spec.worktreePath, ".git"),
+    spec.dotGit,
+    spec.dotGit,
     "--chdir",
     spec.cwd,
     "--seccomp",
     String(spec.seccompFd),
     "--",
-    spec.command,
-    ...spec.args,
+    ...command,
   ];
 }

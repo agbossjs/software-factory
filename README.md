@@ -51,6 +51,17 @@ It guarantees: tracked, untracked and git-ignored files of the worktree, and the
 
 It does not guarantee: containment. The CLI runs as the user with the user's rights. It can read anything the user can, write outside the worktree (only the writes it reports itself are noticed), use the network, and start a process that left the process group and holds nothing open at the moment of the check (it may write later; the boundary is re-checked before the result is used, not continuously). A git-ignored file that was modified cannot be restored, only removed, and a changed file inside the allowed globs is not judged for content. The signature of a file above 256 KiB is not content-hashed. Real containment (a container, a PID and mount namespace, a separate user) is follow-up work.
 
+### `os-sandbox` on macOS needs an acknowledgement
+
+On macOS `isolation: os-sandbox` runs each session under `sandbox-exec` and follows every process the run starts from its root (polling the process table every 50 ms), killing them all when the run ends. One kind of process escapes that: one started by `posix_spawn` in a new session or process group whose parent exits before the next poll. It is not followed, not killed at the end, and may keep running as you, inside the sandbox's rules (it can still write the worktree, and reach the network in a vendor session). So on macOS `os-sandbox` refuses to start unless the profile says it accepts that risk:
+
+```yaml
+isolation: os-sandbox
+osSandbox: { acceptUntrackedSpawnRisk: true }
+```
+
+Without it the start fails with `FactoryError.SandboxUnavailable`. `isolation: container` has no such gap. On Linux `bwrap` gives the run its own PID namespace, which dies with it: no acknowledgement is asked for there.
+
 ## Known gaps in `@agboss/core` 0.1.2
 
 See the issue's report: native Anthropic and Gemini drivers (the API providers use the vendors' OpenAI-compatible endpoints), `preferInstead` on tools, injecting `RateLimitRepository` into a service (the heavy-check slots are lock files, single host), and the `@agboss/{mysql,github,telegram,slack}` packages (storage and channel overlays for them).

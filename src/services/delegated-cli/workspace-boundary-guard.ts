@@ -10,6 +10,9 @@ export interface WorkspaceSnapshot {
   readonly head: string;
   readonly metadata: string;
   readonly ignored: Readonly<Record<string, string>>;
+  /** The submodule entries of the index, and of HEAD's tree: path → object id. */
+  readonly gitlinks: Readonly<Record<string, string>>;
+  readonly headGitlinks: Readonly<Record<string, string>>;
 }
 
 export interface BoundaryInspection {
@@ -36,13 +39,23 @@ export class WorkspaceBoundaryGuard {
 
   /** Records HEAD; a worktree that is not clean cannot be told apart from the session's work, so it is refused. */
   async snapshot(worktreePath: string): Promise<WorkspaceSnapshot> {
+    // the config is checked (and refused when it names a program) before git is asked anything
+    const metadata = await this.reads.metadataDigest(worktreePath);
+    const nested = await this.reads.nestedGitEntries(worktreePath);
+    if (nested.length > 0) {
+      throw new InvalidTargetError(
+        `the worktree holds a .git entry below its root (${nested.map((entry) => entry.path).join(", ")})`,
+      );
+    }
     const dirty = await this.reads.status(worktreePath);
     if (dirty.length > 0) throw new DirtyWorktreeError(dirty.map((entry) => entry.path));
     return {
       worktreePath,
       head: await this.reads.head(worktreePath),
-      metadata: await this.reads.metadataDigest(worktreePath),
+      metadata,
       ignored: await this.reads.ignoredSignature(worktreePath),
+      gitlinks: await this.reads.gitlinks(worktreePath),
+      headGitlinks: await this.reads.treeGitlinks(worktreePath, "HEAD"),
     };
   }
 
@@ -66,6 +79,20 @@ export class WorkspaceBoundaryGuard {
         tampered: true,
       };
     }
+    // git shows no entry named .git, and git asked about the worktree would enter a nested
+    // repository and honour its config (fsmonitor, hooks): any one stops here, before git runs —
+    // the worktree is lost, its undo removes it without following a link
+    const nested = await this.reads.nestedGitEntries(snapshot.worktreePath);
+    if (nested.length > 0) {
+      return {
+        changed: nested.map((entry) => entry.path),
+        violations: nested.map(
+          (entry) =>
+            `${entry.path} (a .git ${entry.symlink ? "link" : "entry"} inside the worktree)`,
+        ),
+        tampered: true,
+      };
+    }
     const status = await this.reads.status(snapshot.worktreePath);
     const committed = await this.reads.diffNames(snapshot.worktreePath, snapshot.head);
     const ignored = changedBetween(
@@ -75,7 +102,25 @@ export class WorkspaceBoundaryGuard {
     const changed = [
       ...new Set([...status.map((entry) => entry.path), ...committed, ...ignored]),
     ].sort();
-    return { changed, violations: violations(changed, this.policy), tampered: false };
+    // a submodule entry added, repointed or removed — in the index, or committed and the index
+    // reset afterwards (HEAD's tree against the snapshot's): git would enter it later
+    const gitlinks = [
+      ...new Set([
+        ...changedBetween(snapshot.gitlinks, await this.reads.gitlinks(snapshot.worktreePath)),
+        ...changedBetween(
+          snapshot.headGitlinks,
+          await this.reads.treeGitlinks(snapshot.worktreePath, "HEAD"),
+        ),
+      ]),
+    ].sort();
+    return {
+      changed: [...new Set([...changed, ...gitlinks])].sort(),
+      violations: [
+        ...violations(changed, this.policy),
+        ...gitlinks.map((path) => `${path} (a submodule entry added, repointed or removed)`),
+      ],
+      tampered: false,
+    };
   }
 
   /** Puts the worktree back to the snapshot. */

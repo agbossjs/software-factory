@@ -25,13 +25,22 @@ const PROBE = String.raw`#!/usr/bin/env node
 const fs = require("node:fs");
 const net = require("node:net");
 const can = (fn) => { try { fn(); return true; } catch { return false; } };
-const connectVia = (target) => new Promise((resolve) => {
-  const url = new URL(process.env.HTTPS_PROXY ?? "http://0.0.0.0:1");
-  const socket = net.connect(Number(url.port), url.hostname, () => socket.write("CONNECT " + target + " HTTP/1.1\r\n\r\n"));
-  socket.once("data", (chunk) => { resolve(chunk.toString().split("\r\n")[0]); socket.destroy(); });
-  socket.once("error", (error) => resolve("error " + error.code));
-  socket.setTimeout(5000, () => { resolve("timeout"); socket.destroy(); });
-});
+// a call to the model proxy: its status, or the error
+const viaProxy = async (path, key) => {
+  const base = process.env.ANTHROPIC_BASE_URL;
+  if (base === undefined) return "no proxy";
+  try {
+    const response = await fetch(base + path, {
+      method: "POST",
+      headers: { "x-api-key": key, "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: "claude-haiku-4-5", max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
+      signal: AbortSignal.timeout(20000),
+    });
+    return response.status;
+  } catch (error) {
+    return "error " + (error.cause?.code ?? error.message);
+  }
+};
 const direct = (host, port) => new Promise((resolve) => {
   const socket = net.connect(port, host, () => { resolve(true); socket.destroy(); });
   socket.once("error", () => resolve(false));
@@ -47,16 +56,18 @@ const direct = (host, port) => new Promise((resolve) => {
     sawHostHome: fs.existsSync("/Users") || fs.existsSync("/home/runner"),
     credential: process.env.ANTHROPIC_API_KEY ?? null,
     other: process.env.AWS_SECRET_ACCESS_KEY ?? null,
-    allowed: await connectVia("api.anthropic.com:443"),
-    refused: await connectVia("example.com:443"),
-    metadata: await connectVia("169.254.169.254:443"),
+    // the model endpoint with the run's token: the proxy injects the (fake, so refused upstream) key
+    messages: await viaProxy("/v1/messages", process.env.ANTHROPIC_API_KEY ?? ""),
+    // a storage endpoint, and the attacker's own key: refused by the proxy itself
+    files: await viaProxy("/v1/files", process.env.ANTHROPIC_API_KEY ?? ""),
+    attackerKey: await viaProxy("/v1/messages", "sk-ant-attacker"),
     directOut: await direct("1.1.1.1", 443),
     // the host's own services, through the bridge gateway or any of its addresses
     hostReached: (await Promise.all(process.argv.slice(2).map((target) => {
       const at = target.lastIndexOf(":");
       return direct(target.slice(0, at), Number(target.slice(at + 1)));
     }))).filter(Boolean).length,
-    proxyEnv: process.env.HTTPS_PROXY ?? null,
+    baseUrl: process.env.ANTHROPIC_BASE_URL ?? null,
   };
   fs.writeFileSync("probe.json", JSON.stringify(result));
 })();
@@ -94,8 +105,6 @@ describe.skipIf(RUNTIME === undefined)("OciContainerSandbox with a real engine",
       {
         image: IMAGE,
         egress: ContainerEgress.Proxy,
-        allowHosts: [],
-        allowPrivateAddresses: false,
         proxyImage: DEFAULT_PROXY_IMAGE,
       },
       { run: hostSandboxCommand(clock), clock, source, newId: () => id },
@@ -167,18 +176,22 @@ describe.skipIf(RUNTIME === undefined)("OciContainerSandbox with a real engine",
     execFileSync("docker", ["pull", "-q", DEFAULT_PROXY_IMAGE], { stdio: "inherit" });
   });
 
-  it("contains a vendor session: worktree only, .git read-only, no HOME, egress only to the model API, never the host", async () => {
-    expect(await probe("it1", DelegatedCliKind.Claude)).toMatchObject({
+  it("contains a vendor session: worktree only, .git read-only, no HOME, its model through the proxy only, no credential, never the host", async () => {
+    const report = await probe("it1", DelegatedCliKind.Claude);
+    // the session holds a run token, never the credential
+    expect(report["credential"]).not.toBe("sk-test-only");
+    expect(String(report["credential"])).toMatch(/^[0-9a-f]{64}$/u);
+    expect(report).toMatchObject({
       wroteWorktree: true,
       wroteDotGit: false,
       wroteRoot: false,
       home: "/tmp/home",
       sawHostHome: false,
-      credential: "sk-test-only",
       other: null,
-      allowed: "HTTP/1.1 200 Connection Established",
-      refused: "HTTP/1.1 403 Forbidden",
-      metadata: "HTTP/1.1 403 Forbidden",
+      // Anthropic answers 401 to the fake key the proxy injected: the call went out, through it
+      messages: 401,
+      files: 403,
+      attackerKey: 401,
       directOut: false,
       hostReached: 0,
     });
@@ -190,8 +203,8 @@ describe.skipIf(RUNTIME === undefined)("OciContainerSandbox with a real engine",
       wroteDotGit: false,
       credential: null,
       other: null,
-      proxyEnv: null,
-      allowed: expect.stringMatching(/^error|^timeout/u) as unknown,
+      baseUrl: null,
+      messages: "no proxy",
       directOut: false,
       hostReached: 0,
     });

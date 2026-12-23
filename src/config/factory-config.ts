@@ -30,9 +30,9 @@ export enum IsolationMode {
 /** How a session container reaches the network. */
 export enum ContainerEgress {
   /**
-   * Through an allowlisting proxy in a container of its own: the session container sits on an
-   * internal network with no route out, and the proxy lets HTTPS through only to the vendor's model
-   * API hosts (and `allowHosts`). The default.
+   * Through the model proxy in a container of its own: the session container sits on an internal
+   * network with no route out and knows only the proxy and a run token; the proxy holds the
+   * vendor's credential and serves the model endpoints only. The default.
    */
   Proxy = "proxy",
   /** No network at all (`--network=none`): for tests and offline runs. */
@@ -52,16 +52,24 @@ export interface ContainerSettings {
   /** The image the vendor CLI runs in: it must hold the CLI under its own name (`claude`, `codex`, `agy`). */
   readonly image: string;
   readonly egress: ContainerEgress;
-  /** Hosts the proxy lets through besides the vendor's own model API hosts. */
-  readonly allowHosts: readonly string[];
-  /** Lets the proxy reach private, loopback and link-local addresses: off unless said. */
-  readonly allowPrivateAddresses: boolean;
-  /** The image the egress proxy runs on (a stock Node image). */
+  /** The image the model proxy runs on (a stock Node image, pinned by digest). */
   readonly proxyImage: string;
 }
 
+/** The settings of `IsolationMode.OsSandbox` (the profile's `osSandbox:` mapping). */
+export interface OsSandboxSettings {
+  /**
+   * macOS only: run under `sandbox-exec` although a process the run starts with `posix_spawn` in a
+   * new session or process group, whose parent exits within one poll (50 ms), is neither followed
+   * nor killed at teardown and may keep running. Without it `os-sandbox` refuses to start on
+   * macOS. Linux (`bwrap`, its own PID namespace) does not need it.
+   */
+  readonly acceptUntrackedSpawnRisk: boolean;
+}
+
 /** The proxy's image when the profile names none. */
-export const DEFAULT_PROXY_IMAGE = "node:24-alpine";
+export const DEFAULT_PROXY_IMAGE =
+  "node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f";
 
 /** How the factory spreads parallel work over one repository. */
 export enum ConcurrencyStrategy {
@@ -110,6 +118,8 @@ export interface FactoryProfile {
   readonly isolation: IsolationMode;
   /** The container's settings; present exactly when `isolation` is `IsolationMode.Container`. */
   readonly container?: ContainerSettings;
+  /** The settings of `IsolationMode.OsSandbox`; present only under it. */
+  readonly osSandbox?: OsSandboxSettings;
   readonly roles: Readonly<Record<FactoryRole, RoleConfig>>;
 }
 

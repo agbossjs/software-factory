@@ -201,5 +201,8 @@ export function changedBetween(
   after: Readonly<Record<string, string>>,
 ): readonly string[] {
   const names = new Set([...Object.keys(before), ...Object.keys(after)]);
-  return [...names].filter((name) => before[name] !== after[name]).sort();
+  // own properties only: a name like `__proto__` is compared, never looked up on a prototype
+  const valueOf = (record: Readonly<Record<string, string>>, name: string): string | undefined =>
+    Object.hasOwn(record, name) ? record[name] : undefined;
+  return [...names].filter((name) => valueOf(before, name) !== valueOf(after, name)).sort();
 }

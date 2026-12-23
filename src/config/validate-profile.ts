@@ -8,6 +8,7 @@ import {
   NodeAutonomyMode,
   VENDOR_TERMS_URLS,
   type ContainerSettings,
+  type OsSandboxSettings,
   type FactoryProfile,
   type FactoryRole,
   type RoleConfig,
@@ -72,6 +73,33 @@ function roleOf(role: FactoryRole, raw: unknown, issues: string[]): RoleConfig |
   return raw as unknown as RoleConfig;
 }
 
+/** The profile's `osSandbox:` mapping: only under `isolation: os-sandbox`, only known keys, a boolean flag. */
+function osSandboxOf(
+  mode: IsolationMode,
+  raw: unknown,
+  issues: string[],
+): OsSandboxSettings | undefined {
+  if (raw === undefined) return undefined;
+  if (mode !== IsolationMode.OsSandbox) {
+    issues.push(`osSandbox is only for isolation: ${IsolationMode.OsSandbox}`);
+    return undefined;
+  }
+  if (!isRecord(raw)) {
+    issues.push("osSandbox must be a mapping");
+    return undefined;
+  }
+  const before = issues.length;
+  for (const key of Object.keys(raw)) {
+    if (key !== "acceptUntrackedSpawnRisk")
+      issues.push(`osSandbox.${key} is not an OS sandbox setting`);
+  }
+  const accept = raw["acceptUntrackedSpawnRisk"];
+  if (accept !== undefined && typeof accept !== "boolean") {
+    issues.push("osSandbox.acceptUntrackedSpawnRisk must be true or false");
+  }
+  return issues.length > before ? undefined : { acceptUntrackedSpawnRisk: accept === true };
+}
+
 /** The identity a role runs under: two roles with the same one share a session's account and model. */
 const identityOf = (role: RoleConfig): string =>
   `${role.mode}|${role.delegatedCli ?? ""}|${role.model}`;
@@ -98,7 +126,14 @@ export const usesSubscriptionCli = (profile: FactoryProfile): boolean =>
 export function validateProfile(raw: unknown): FactoryProfile {
   if (!isRecord(raw)) throw new InvalidProfileError(["the profile is not a mapping"]);
   const issues: string[] = [];
-  const { name, acknowledgeVendorTermsRisk, concurrency, isolation, container: containerRaw } = raw;
+  const {
+    name,
+    acknowledgeVendorTermsRisk,
+    concurrency,
+    isolation,
+    container: containerRaw,
+    osSandbox: osSandboxRaw,
+  } = raw;
   if (typeof name !== "string" || name.trim() === "") issues.push("name is empty");
   if (acknowledgeVendorTermsRisk !== undefined && typeof acknowledgeVendorTermsRisk !== "boolean") {
     issues.push("acknowledgeVendorTermsRisk must be true or false");
@@ -141,6 +176,7 @@ export function validateProfile(raw: unknown): FactoryProfile {
   } else if (containerRaw !== undefined) {
     issues.push(`container is only for isolation: ${IsolationMode.Container}`);
   }
+  const osSandbox = osSandboxOf(mode, osSandboxRaw, issues);
   if (issues.length > 0) throw new InvalidProfileError(issues);
 
   const profile: FactoryProfile = {
@@ -150,6 +186,7 @@ export function validateProfile(raw: unknown): FactoryProfile {
       (concurrency as ConcurrencyStrategy | undefined) ?? ConcurrencyStrategy.SerialPerRepo,
     isolation: mode,
     ...(container === undefined ? {} : { container }),
+    ...(osSandbox === undefined ? {} : { osSandbox }),
     roles: roles as Record<FactoryRole, RoleConfig>,
   };
   if (Object.values(profile.roles).some(usesRiskyCli) && !profile.acknowledgeVendorTermsRisk) {

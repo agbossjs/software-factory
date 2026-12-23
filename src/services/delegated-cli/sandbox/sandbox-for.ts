@@ -20,7 +20,7 @@ export interface SandboxDeps {
  * provide is a `FactorySandboxUnavailableError`, never another mode.
  */
 export function sandboxFor(
-  profile: Pick<FactoryProfile, "isolation" | "container">,
+  profile: Pick<FactoryProfile, "isolation" | "container" | "osSandbox">,
   deps: SandboxDeps,
 ): SandboxBackend {
   const run = deps.run ?? hostSandboxCommand(deps.clock);
@@ -40,6 +40,11 @@ export function sandboxFor(
         source: deps.source,
       });
     case IsolationMode.OsSandbox:
-      return new OsNativeSandbox({ run, clock: deps.clock, source: deps.source });
+      return new OsNativeSandbox({
+        run,
+        clock: deps.clock,
+        source: deps.source,
+        acceptUntrackedSpawnRisk: profile.osSandbox?.acceptUntrackedSpawnRisk === true,
+      });
   }
 }

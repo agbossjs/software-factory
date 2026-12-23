@@ -6,6 +6,7 @@ import {
   DelegatedCliKind,
   FACTORY_ROLES,
   ContainerEgress,
+  DEFAULT_PROXY_IMAGE,
   IsolationMode,
   NodeAutonomyMode,
 } from "../../src/config/factory-config.js";
@@ -162,27 +163,23 @@ describe("the container settings of a profile", () => {
     expect(profile.container).toEqual({
       image: "factory-cli:1",
       egress: ContainerEgress.Proxy,
-      allowHosts: [],
-      allowPrivateAddresses: false,
-      proxyImage: "node:24-alpine",
+      proxyImage: DEFAULT_PROXY_IMAGE,
     });
   });
 
-  it("take the offline mode and extra hosts as written", () => {
+  it("take the offline mode as written", () => {
     const profile = validateProfile(
       delegated({
         container: {
           image: "factory-cli:1",
           runtime: "podman",
           egress: "none",
-          allowHosts: ["*.example.com", "proxy.corp.test"],
         },
       }),
     );
     expect(profile.container).toMatchObject({
       runtime: "podman",
       egress: ContainerEgress.None,
-      allowHosts: ["*.example.com", "proxy.corp.test"],
     });
   });
 
@@ -197,16 +194,8 @@ describe("the container settings of a profile", () => {
     ],
     [{ image: "x", egress: "open" }, "container.egress must be one of proxy, none"],
     [{ image: "x", runtime: "lxc" }, "container.runtime must be one of docker, podman"],
-    [{ image: "x", allowHosts: "a.test" }, "container.allowHosts must be a list of hosts"],
-    [
-      { image: "x", allowHosts: ["https://a.test"] },
-      'container.allowHosts: "https://a.test" is not a host name',
-    ],
-    [
-      { image: "x", allowPrivateAddresses: "yes" },
-      "container.allowPrivateAddresses must be true or false",
-    ],
     [{ image: "x", mounts: ["/"] }, "container.mounts is not a container setting"],
+    [{ image: "x", allowHosts: ["a.test"] }, "container.allowHosts is not a container setting"],
   ])("refuse %j", (container, issue) => {
     expect(issuesOf(delegated({ container }))).toContain(issue);
   });
@@ -215,6 +204,36 @@ describe("the container settings of a profile", () => {
     expect(
       issuesOf(delegated({ isolation: "host-post-check", container: { image: "x" } })),
     ).toContain("container is only for isolation: container");
+  });
+});
+
+describe("the OS sandbox settings of a profile", () => {
+  const os = (osSandbox: unknown, isolation = "os-sandbox"): Record<string, unknown> =>
+    base({ isolation, container: undefined, osSandbox });
+
+  it("take the macOS untracked-spawn acknowledgement, off unless said", () => {
+    expect(validateProfile(os({ acceptUntrackedSpawnRisk: true })).osSandbox).toEqual({
+      acceptUntrackedSpawnRisk: true,
+    });
+    expect(validateProfile(os({})).osSandbox).toEqual({ acceptUntrackedSpawnRisk: false });
+    expect(validateProfile(os(undefined)).osSandbox).toBeUndefined();
+  });
+
+  it.each([
+    [
+      { acceptUntrackedSpawnRisk: "yes" },
+      "os-sandbox",
+      "osSandbox.acceptUntrackedSpawnRisk must be true or false",
+    ],
+    [{ trackHarder: true }, "os-sandbox", "osSandbox.trackHarder is not an OS sandbox setting"],
+    ["on", "os-sandbox", "osSandbox must be a mapping"],
+    [
+      { acceptUntrackedSpawnRisk: true },
+      "host-post-check",
+      "osSandbox is only for isolation: os-sandbox",
+    ],
+  ])("refuse %j under %s", (osSandbox, isolation, issue) => {
+    expect(issuesOf(os(osSandbox, isolation))).toContain(issue);
   });
 });
 
