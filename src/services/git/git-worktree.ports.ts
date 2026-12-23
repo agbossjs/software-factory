@@ -42,12 +42,13 @@ export abstract class GitWorktreeReadPort {
   ): Promise<Readonly<Record<string, string>>>;
   /**
    * The ones of `paths` that are a symbolic link (in the worktree, in the index, or in the tree
-   * of any of `refs`) or a file linked more than once (a hard link).
+   * of any of `refs`) or — on macOS, or with `hardLinks` — a file linked more than once.
    */
   abstract linksAmong(
     worktree: WorktreeRef,
     paths: readonly string[],
     refs: readonly string[],
+    options?: { readonly hardLinks?: boolean },
   ): Promise<readonly string[]>;
   /** The hook directories the repository's tool config names (lefthook's `source_dir`). */
   abstract hookSourceDirs(worktree: WorktreeRef): Promise<readonly string[]>;
@@ -80,6 +81,9 @@ export abstract class GitWorktreeWritePort {
 
   /** Removes a worktree whose git metadata cannot be trusted, without running git. */
   abstract discardTampered(worktree: WorktreeRef): Promise<void>;
+
+  /** Removes the quarantines earlier removals kept, but none whose run may be live; gives those kept. */
+  abstract sweepQuarantines(): Promise<readonly string[]>;
 
   /** Puts the worktree back to `head`: tracked, untracked and ignored files, nested repositories and `.git` entries alike. */
   abstract revert(worktree: WorktreeRef, head: string): Promise<void>;

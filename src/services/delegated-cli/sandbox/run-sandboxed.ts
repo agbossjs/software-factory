@@ -1,3 +1,4 @@
+import { withLiveMarker } from "../../git/remove-tree.js";
 import { isAbsolute, relative } from "node:path";
 import type { Clock } from "@agboss/core";
 import type { FactoryProfile } from "../../../config/factory-config.js";
@@ -39,23 +40,26 @@ export async function runProjectCode(
   await sandbox.ensureAvailable();
   // the worktree comes from the execution, never from what is on disk: a .git a session planted
   // further down must not decide what a sandbox mounts
-  const prepared = await sandbox.prepare(
-    { command: run.command, args: run.args, stdin: "", cwd, env: childEnvOf(process.env) },
-    { worktreePath, imageCommand: run.imageCommand },
-  );
-  try {
-    return await runBounded(prepared.launch.command, prepared.launch.args, {
-      cwd: prepared.launch.cwd,
-      env: prepared.launch.env,
-      timeoutMs: run.timeoutMs,
-      clock,
-      ...(prepared.launch.onSpawn === undefined ? {} : { onSpawn: prepared.launch.onSpawn }),
-      ...(prepared.launch.inheritedFiles === undefined
-        ? {}
-        : { inheritedFiles: prepared.launch.inheritedFiles }),
-      ...(run.signal === undefined ? {} : { signal: run.signal }),
-    });
-  } finally {
-    await prepared.teardown();
-  }
+  // marked live until the sandbox proves the run over: no removal touches the tree before
+  return withLiveMarker(worktreePath, async () => {
+    const prepared = await sandbox.prepare(
+      { command: run.command, args: run.args, stdin: "", cwd, env: childEnvOf(process.env) },
+      { worktreePath, imageCommand: run.imageCommand },
+    );
+    try {
+      return await runBounded(prepared.launch.command, prepared.launch.args, {
+        cwd: prepared.launch.cwd,
+        env: prepared.launch.env,
+        timeoutMs: run.timeoutMs,
+        clock,
+        ...(prepared.launch.onSpawn === undefined ? {} : { onSpawn: prepared.launch.onSpawn }),
+        ...(prepared.launch.inheritedFiles === undefined
+          ? {}
+          : { inheritedFiles: prepared.launch.inheritedFiles }),
+        ...(run.signal === undefined ? {} : { signal: run.signal }),
+      });
+    } finally {
+      await prepared.teardown();
+    }
+  });
 }

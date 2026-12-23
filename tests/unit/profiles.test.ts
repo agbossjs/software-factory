@@ -7,6 +7,7 @@ import {
   FACTORY_ROLES,
   ContainerEgress,
   DEFAULT_PROXY_IMAGE,
+  DEFAULT_PROXY_MEMORY,
   IsolationMode,
   NodeAutonomyMode,
 } from "../../src/config/factory-config.js";
@@ -164,7 +165,16 @@ describe("the container settings of a profile", () => {
       image: "factory-cli:1",
       egress: ContainerEgress.Proxy,
       proxyImage: DEFAULT_PROXY_IMAGE,
+      proxyMemory: DEFAULT_PROXY_MEMORY,
     });
+    expect(DEFAULT_PROXY_MEMORY).toBe("512m");
+    expect(
+      validateProfile(delegated({ container: { image: "factory-cli:1", proxyMemory: "1g" } }))
+        .container?.proxyMemory,
+    ).toBe("1g");
+    expect(
+      issuesOf(delegated({ container: { image: "factory-cli:1", proxyMemory: "lots" } })),
+    ).toContain('container.proxyMemory must be a size like "512m" or "1g"');
   });
 
   it("take the offline mode as written", () => {
