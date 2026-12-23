@@ -247,6 +247,75 @@ function openAiItemProblem(item: Json): string | undefined {
   return undefined;
 }
 
+/** `tool_choice` may say how to pick among the client's tools, never name another tool type. */
+const CHOICE_TYPES = new Set(["auto", "any", "none", "required", "tool", "function", "custom"]);
+const CHOICE_KEYS = new Set(["type", "name", "function", "disable_parallel_tool_use"]);
+
+function toolChoiceProblem(choice: Json | undefined): string | undefined {
+  if (choice === undefined) return undefined;
+  if (typeof choice === "string") {
+    return CHOICE_TYPES.has(choice) ? undefined : `a tool_choice of ${shown(choice)}`;
+  }
+  if (!isObject(choice)) return "a tool_choice that is neither a word nor an object";
+  const type = choice["type"];
+  if (typeof type !== "string" || !CHOICE_TYPES.has(type)) {
+    return `a tool_choice of type ${shown(type)}`;
+  }
+  for (const key of Object.keys(choice)) {
+    if (!CHOICE_KEYS.has(key)) return `a tool_choice with ${shown(key)}`;
+  }
+  const fn = choice["function"];
+  if (fn !== undefined && (!isObject(fn) || Object.keys(fn).some((key) => key !== "name"))) {
+    return "a tool_choice function that is not just a name";
+  }
+  return undefined;
+}
+
+/** How deep a model call's JSON may nest: a protocol bound (the APIs' own bodies stay far below). */
+const MAX_DEPTH = 64;
+
+/**
+ * Why the JSON text may not be parsed as the vendor would, or `undefined`: a key twice in one object
+ * (a parser that keeps the first copy would see another request than the one checked), or nesting
+ * deeper than MAX_DEPTH. One pass, no recursion; the text's syntax is JSON.parse's to check.
+ */
+function structureProblem(text: string): string | undefined {
+  const keys: (Set<string> | undefined)[] = [];
+  let expectKey = false;
+  for (let at = 0; at < text.length; at += 1) {
+    const char = text[at];
+    if (char === "{" || char === "[") {
+      keys.push(char === "{" ? new Set() : undefined);
+      if (keys.length > MAX_DEPTH) return `a body nested deeper than ${String(MAX_DEPTH)} levels`;
+      expectKey = char === "{";
+    } else if (char === "}" || char === "]") {
+      keys.pop();
+      expectKey = false;
+    } else if (char === ",") {
+      expectKey = keys.at(-1) !== undefined;
+    } else if (char === ":") {
+      expectKey = false;
+    } else if (char === '"') {
+      let end = at + 1;
+      while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+      if (expectKey) {
+        let key: string;
+        try {
+          key = JSON.parse(text.slice(at, end + 1)) as string;
+        } catch {
+          return "a body that is not JSON";
+        }
+        const seen = keys.at(-1);
+        if (seen?.has(key) === true) return `a duplicate key ${shown(key)}`;
+        seen?.add(key);
+        expectKey = false;
+      }
+      at = end;
+    }
+  }
+  return undefined;
+}
+
 /** Why the tools list may not go through, or `undefined`: client-side tools only. */
 function toolsProblem(flavor: ModelFlavor, tools: Json | undefined): string | undefined {
   if (tools === undefined) return undefined;
@@ -275,12 +344,54 @@ export function requestProblem(
   body: Buffer,
   model?: string,
 ): string | undefined {
+  const checked = checkedRequest(flavor, path, body, model);
+  return "problem" in checked ? checked.problem : undefined;
+}
+
+/**
+ * A body checked, and the bytes to send for it: the object the policy approved, serialized again
+ * (never the client's bytes — another parser could read them otherwise), `store: false` for an
+ * OpenAI call that left it out. Or why it may not go.
+ */
+export function checkedRequest(
+  flavor: ModelFlavor,
+  path: string,
+  body: Buffer,
+  model?: string,
+): { readonly problem: string } | { readonly forward: Buffer } {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
+  } catch {
+    return { problem: "a body that is not valid UTF-8" };
+  }
+  const structure = structureProblem(text);
+  if (structure !== undefined) return { problem: structure };
   let parsed: Json;
   try {
-    parsed = JSON.parse(body.toString("utf8")) as Json;
+    parsed = JSON.parse(text) as Json;
   } catch {
-    return "a body that is not JSON";
+    return { problem: "a body that is not JSON" };
   }
+  const problem = parsedProblem(flavor, path, parsed, model);
+  if (problem !== undefined) return { problem };
+  const sent =
+    // every OpenAI route that takes `store` stores nothing unless the body says false already
+    isObject(parsed) &&
+    flavor === "openai" &&
+    (ALLOWED_FIELDS[path] ?? []).includes("store") &&
+    parsed["store"] === undefined
+      ? { ...parsed, store: false }
+      : parsed;
+  return { forward: Buffer.from(JSON.stringify(sent), "utf8") };
+}
+
+function parsedProblem(
+  flavor: ModelFlavor,
+  path: string,
+  parsed: Json,
+  model: string | undefined,
+): string | undefined {
   if (!isObject(parsed)) return "a body that is not a JSON object";
   const allowed = ALLOWED_FIELDS[path];
   if (allowed === undefined) return `the route ${shown(path)}`;
@@ -292,7 +403,7 @@ export function requestProblem(
   }
   const modelIssue = modelProblem(flavor, parsed["model"], model);
   if (modelIssue !== undefined) return modelIssue;
-  const tools = toolsProblem(flavor, parsed["tools"]);
+  const tools = toolsProblem(flavor, parsed["tools"]) ?? toolChoiceProblem(parsed["tool_choice"]);
   if (tools !== undefined) return tools;
   if (flavor === "anthropic") {
     const system = parsed["system"];

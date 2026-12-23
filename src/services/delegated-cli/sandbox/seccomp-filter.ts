@@ -1,8 +1,8 @@
 /**
  * A classic-BPF seccomp program for `bwrap --seccomp`: no io_uring (it could do what the filter
  * forbids without the syscalls it checks), no kernel keyring (`keyctl`, `add_key`,
- * `request_key`: Kerberos caches and other secrets live there), and — for a run of the target's
- * code — no Unix socket; everything else allowed. Every run has its own network namespace, so the
+ * `request_key`: Kerberos caches and other secrets live there), sockets of inet, inet6 and netlink
+ * only (and Unix for a vendor session); everything else allowed. Every run has its own network namespace, so the
  * host's abstract Unix sockets are out of reach anyway. A
  * syscall of another architecture (or the x32 ABI) kills the process: the filter cannot vouch for
  * it.
@@ -32,6 +32,8 @@ const NR = 0;
 const ARCH = 4;
 const ARG0_LOW = 16;
 const AF_UNIX = 1;
+/** AF_INET, AF_INET6, AF_NETLINK: per network namespace. */
+const INET_FAMILIES: readonly number[] = [2, 10, 16];
 
 interface ArchSyscalls {
   readonly audit: number;
@@ -65,6 +67,7 @@ export function sandboxSeccompFilter(
 ): Buffer {
   const known = ARCHES[arch];
   if (known === undefined) throw new Error(`no seccomp filter for the architecture ${arch}`);
+  const families = options.denyUnixSockets ? INET_FAMILIES : [AF_UNIX, ...INET_FAMILIES];
   const all: Instruction[] = [
     { op: "ld", offset: ARCH },
     { op: "jeq", k: known.audit, yes: "nr", no: "kill" },
@@ -73,23 +76,21 @@ export function sandboxSeccompFilter(
     { op: "jeq", k: known.ioUringSetup, yes: "deny", no: "add_key", label: "uring" },
     { op: "jeq", k: known.keyring[0], yes: "keyring", no: "request_key", label: "add_key" },
     { op: "jeq", k: known.keyring[1], yes: "keyring", no: "keyctl", label: "request_key" },
-    {
+    { op: "jeq", k: known.keyring[2], yes: "keyring", no: "socket", label: "keyctl" },
+    // socket(): an allowlist of address families. inet, inet6 and netlink stay inside the run's
+    // own network namespace; AF_VSOCK (a VM's host) and the rest do not. A run of the target's
+    // code gets no Unix socket either (a path socket outside the hidden dirs — a database, the
+    // nix daemon, lxd — would be one); a vendor session needs one, to its model proxy, and its
+    // root is an allowlist instead
+    { op: "jeq", k: known.socket, yes: "family", no: "allow", label: "socket" },
+    { op: "ld", offset: ARG0_LOW, label: "family" },
+    ...families.map((family, index): Instruction => ({
       op: "jeq",
-      k: known.keyring[2],
-      yes: "keyring",
-      no: options.denyUnixSockets ? "socket" : "allow",
-      label: "keyctl",
-    },
-    // a run of the target's code reaches no Unix socket at all (a path socket outside the hidden
-    // dirs — a database, the nix daemon, lxd — would be one); a vendor session needs one, to its
-    // model proxy, and its root is an allowlist instead
-    ...(options.denyUnixSockets
-      ? [
-          { op: "jeq" as const, k: known.socket, yes: "family", no: "allow", label: "socket" },
-          { op: "ld" as const, offset: ARG0_LOW, label: "family" },
-          { op: "jeq" as const, k: AF_UNIX, yes: "deny", no: "allow" },
-        ]
-      : []),
+      k: family,
+      yes: "allow",
+      no: index === families.length - 1 ? "deny" : `family-${String(index + 1)}`,
+      ...(index === 0 ? {} : { label: `family-${String(index)}` }),
+    })),
     { op: "ret", k: SECCOMP_RET_ERRNO | EACCES, label: "deny" },
     { op: "ret", k: SECCOMP_RET_ERRNO | EPERM, label: "keyring" },
     { op: "ret", k: SECCOMP_RET_ALLOW, label: "allow" },

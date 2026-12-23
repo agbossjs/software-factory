@@ -105,6 +105,7 @@ export async function cageHarness(
         task: "Add a feature.",
         worktreePath: handle.worktreePath,
         gitDir: handle.gitDir,
+        metadataDigest: handle.metadataDigest,
         policy: { subPath, allowedPaths: ["**"], allowCiWorkflowEdits: false },
         limits: LIMITS,
         signal: new AbortController().signal,

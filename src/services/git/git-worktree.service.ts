@@ -1,5 +1,6 @@
+import { existsSync } from "node:fs";
 import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { AllowAmbientEffects, Injectable, type InferEnv } from "@agboss/core";
 import { factoryEnv } from "../../environments/factory.env.js";
 import { InvalidTargetError } from "../../errors/factory-errors.js";
@@ -18,6 +19,7 @@ import {
   type RepositoryDirs,
 } from "./git-integrity.js";
 import { hookSourceDirs } from "../workspace/hook-source-dirs.js";
+import { removeTree } from "./remove-tree.js";
 import { runGit, SAFE_DIFF_FLAGS } from "./run-git.js";
 import { branchOf, worktreePathOf } from "./worktree-path.js";
 
@@ -48,19 +50,41 @@ const inRepository = (
 ): Promise<string> => runGit(repoPath, [`--git-dir=${dirs.gitDir}`, ...args]);
 
 /**
- * The gitdir git registered for the worktree at `worktreePath`, from the repository's own
- * `worktrees/<name>/gitdir` files (each holds the path of its worktree's `.git`): the worktree's
- * pointer file is not asked.
+ * git's admin entry for the worktree at `worktreePath`: a direct child of `<commonDir>/worktrees`
+ * whose `gitdir` file (the repository's, which the factory trusts) names `<worktreePath>/.git`.
+ * The worktree's own `.git` is never read nor resolved (a session can point it at another
+ * execution's). With `recorded` (the gitdir recorded when the worktree was made), that entry
+ * only, and it must be such a child; `undefined` when git has none.
  */
-async function registeredGitDirOf(dirs: RepositoryDirs, worktreePath: string): Promise<string> {
-  const admin = join(dirs.commonDir, "worktrees");
-  const wanted = await realpath(join(worktreePath, ".git")).catch(() => join(worktreePath, ".git"));
-  for (const name of await readdir(admin).catch(() => [] as string[])) {
-    const pointer = await readFile(join(admin, name, "gitdir"), "utf8").catch(() => "");
-    const target = await realpath(pointer.trim()).catch(() => pointer.trim());
-    if (target === wanted) return join(admin, name);
+async function adminEntryOf(
+  dirs: RepositoryDirs,
+  worktreePath: string,
+  recorded?: string,
+): Promise<string | undefined> {
+  const parent = join(dirs.commonDir, "worktrees");
+  if (recorded !== undefined && dirname(recorded) !== parent) {
+    throw new InvalidTargetError(
+      `"${recorded}" is not an entry of ${parent}: not a worktree's gitdir, nothing removed`,
+    );
   }
-  throw new InvalidTargetError(`git has no worktree registered at ${worktreePath}`);
+  // the worktree directory resolved (its parents are the factory's), never its .git entry
+  const wanted = await realpath(worktreePath).catch(() => worktreePath);
+  const names =
+    recorded === undefined
+      ? await readdir(parent).catch(() => [] as string[])
+      : [basename(recorded)];
+  for (const name of names) {
+    const pointer = (await readFile(join(parent, name, "gitdir"), "utf8").catch(() => "")).trim();
+    if (basename(pointer) !== ".git") continue;
+    const dir = await realpath(dirname(pointer)).catch(() => dirname(pointer));
+    if (dir === wanted) return join(parent, name);
+  }
+  if (recorded !== undefined && existsSync(recorded)) {
+    throw new InvalidTargetError(
+      `"${recorded}" is not git's entry for ${worktreePath}: nothing removed`,
+    );
+  }
+  return undefined;
 }
 
 /** Whether `git rev-parse --verify` finds the ref. */
@@ -173,6 +197,8 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
       await inRepository(input.repoPath, dirs, [
         "worktree",
         "add",
+        // no upstream: making the branch writes nothing into the shared config
+        "--no-track",
         "-B",
         branch,
         worktreePath,
@@ -181,7 +207,10 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
     }
     // the gitdir is asked of the repository (which the factory trusts), never read from the
     // worktree's .git pointer: from now on every git command names it
-    const gitDir = await registeredGitDirOf(dirs, worktreePath);
+    const gitDir = await adminEntryOf(dirs, worktreePath);
+    if (gitDir === undefined) {
+      throw new InvalidTargetError(`git has no worktree registered at ${worktreePath}`);
+    }
     const worktree = { worktreePath, gitDir };
     return {
       worktreePath,
@@ -196,16 +225,15 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
   async removeWorktree(input: {
     readonly repoPath: string;
     readonly executionId: string;
+    readonly gitDir?: string;
   }): Promise<void> {
     const dirs = await refuseRepositoryConfig(input.repoPath);
     const worktreePath = this.worktreePathOf(input.executionId);
-    const listed = parseWorktreeList(
-      await inRepository(input.repoPath, dirs, ["worktree", "list", "--porcelain"]),
-    );
-    if (listed.includes(worktreePath)) {
-      await inRepository(input.repoPath, dirs, ["worktree", "remove", "--force", worktreePath]);
-    }
-    await rm(worktreePath, { recursive: true, force: true });
+    // no git command runs in the worktree (its .git pointer may have been rewritten): the files
+    // and git's admin entry go by file-system operations, then git forgets the worktree
+    const admin = await adminEntryOf(dirs, worktreePath, input.gitDir);
+    await removeTree(worktreePath);
+    if (admin !== undefined) await removeTree(admin, { quarantineIn: dirs.commonDir });
     await inRepository(input.repoPath, dirs, ["worktree", "prune"]);
     const branch = branchOf(input.executionId);
     if (await hasRef(input.repoPath, dirs, `refs/heads/${branch}`)) {
@@ -264,7 +292,11 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
     }
     for (const path of wanted) {
       const stat = await lstat(join(worktree.worktreePath, path)).catch(() => undefined);
-      if (stat?.isSymbolicLink() === true) found.add(path);
+      // a symbolic link, or a file linked twice (a hard link to one outside the worktree would
+      // make a write through the worktree land there)
+      if (stat?.isSymbolicLink() === true || (stat?.isFile() === true && stat.nlink > 1)) {
+        found.add(path);
+      }
     }
     return [...found].sort();
   }
@@ -288,8 +320,17 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
    * followed). Its branch stays in the repository, for a human to look at.
    */
   async discardTampered(worktree: WorktreeRef): Promise<void> {
-    await rm(worktree.worktreePath, { recursive: true, force: true });
-    await rm(worktree.gitDir, { recursive: true, force: true });
+    // the recorded gitdir is git's admin entry for a worktree, never anything else
+    if (basename(dirname(worktree.gitDir)) !== "worktrees") {
+      throw new InvalidTargetError(`"${worktree.gitDir}" is not a worktree's gitdir: not removed`);
+    }
+    // the admin entry goes even when the worktree cannot: git must not use it again
+    const failures: unknown[] = [];
+    await removeTree(worktree.worktreePath).catch((error: unknown) => failures.push(error));
+    await removeTree(worktree.gitDir, { quarantineIn: dirname(dirname(worktree.gitDir)) }).catch(
+      (error: unknown) => failures.push(error),
+    );
+    if (failures.length > 0) throw failures[0];
   }
 
   nestedGitEntries(worktree: WorktreeRef): Promise<readonly NestedGitEntry[]> {

@@ -99,6 +99,9 @@ export function seatbeltProfile(spec: SeatbeltSpec): string {
     // directory under the path every later check looks at), nor any directory above it
     `(deny file-write-unlink ${[spec.worktreePath, ...ancestorsOf(spec.worktreePath)].map((path) => `(literal ${quoted(path)})`).join(" ")})`,
     `(deny file-write-create (literal ${quoted(spec.worktreePath)}))`,
+    // no hard link, not even inside the worktree: one to a file outside it would make a write
+    // through the worktree land there (the check after the run refuses a file linked twice too)
+    "(deny file-link)",
     "",
   ].join("\n");
 }

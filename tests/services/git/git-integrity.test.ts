@@ -95,7 +95,7 @@ describe("the git config is read as git parses it", () => {
         '[remote "origin"]\n\turl = https://example.test/r.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n' +
         '[branch "feat.x"]\n\tmerge = refs/heads/feat.x\n[extensions]\n\tworktreeConfig = true\n',
     );
-    expect(digest).toMatch(/^[0-9a-f]{64}$/u);
+    expect(digest).toMatch(/^[^\n]+\t[0-9a-f]{64}(?:\n[^\n]+\t[0-9a-f]{64})+$/u);
   });
 
   it("takes the config of a linked worktree (common config and config.worktree)", async () => {
@@ -106,7 +106,9 @@ describe("the git config is read as git parses it", () => {
       join(repo.root, ".git/worktrees/w1/config.worktree"),
       "[core]\n\tautocrlf = false\n",
     );
-    expect(await gitMetadataDigest(linked)).toMatch(/^[0-9a-f]{64}$/u);
+    expect(await gitMetadataDigest(linked)).toMatch(
+      /^[^\n]+\t[0-9a-f]{64}(?:\n[^\n]+\t[0-9a-f]{64})+$/u,
+    );
   });
 
   it("refuses a config that is a symbolic link", async () => {

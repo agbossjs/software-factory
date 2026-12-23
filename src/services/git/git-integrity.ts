@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir, readlink, realpath } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { InvalidTargetError } from "../../errors/factory-errors.js";
 import { isPlainGitConfigKey } from "./git-config-allowlist.js";
 import { runGit } from "./run-git.js";
@@ -140,8 +140,11 @@ async function packedReplaceRefsOf(commonDir: string): Promise<Buffer | undefine
  * sections and subsections split, whitespace, continuations and the legacy `[section.sub]`
  * spelling resolved. Bytes git cannot parse are refused too.
  */
-async function refuseUnlistedKeys(file: string, bytes: Buffer | undefined): Promise<void> {
-  if (bytes === undefined) return;
+async function refuseUnlistedKeys(
+  file: string,
+  bytes: Buffer | undefined,
+): Promise<readonly string[]> {
+  if (bytes === undefined) return [];
   let listing: string;
   try {
     listing = await runGit(
@@ -152,8 +155,8 @@ async function refuseUnlistedKeys(file: string, bytes: Buffer | undefined): Prom
   } catch {
     throw new InvalidTargetError(`git cannot parse the config "${file}": refused`);
   }
-  for (const entry of listing.split("\0")) {
-    if (entry === "") continue;
+  const entries = listing.split("\0").filter((entry) => entry !== "");
+  for (const entry of entries) {
     const name = entry.split("\n", 1)[0] ?? "";
     if (!isPlainGitConfigKey(name)) {
       throw new InvalidTargetError(
@@ -161,6 +164,51 @@ async function refuseUnlistedKeys(file: string, bytes: Buffer | undefined): Prom
       );
     }
   }
+  return entries;
+}
+
+/** A config's entries split: what is hashed whole, and other branches' ordinary tracking keys. */
+interface ConfigView {
+  readonly hashed: Buffer;
+  readonly tracking: readonly (readonly [string, string])[];
+}
+
+/**
+ * What of a config's entries (`name\nvalue`, as git lists them, every one a plain key) decides
+ * this worktree's git. Another branch's tracking keys, which git and the developer rewrite
+ * whenever a branch with an upstream is made or deleted, are set apart — but only when they are
+ * ordinary: `remote` is `.` or a remote this config defines (its url stays hashed), `merge` a
+ * `refs/heads/` ref. Any other value is hashed with the rest.
+ */
+function configViewOf(
+  entries: readonly string[],
+  ownBranch: string | undefined,
+  merged: { readonly count: ReadonlyMap<string, number>; readonly worktreeFile: boolean },
+): ConfigView {
+  const pairs = entries.map((entry) => {
+    const cut = entry.indexOf("\n");
+    return cut < 0
+      ? ([entry, ""] as const)
+      : ([entry.slice(0, cut), entry.slice(cut + 1)] as const);
+  });
+  const remotes = new Set(pairs.flatMap(([name]) => /^remote\.(.+)\.url$/su.exec(name)?.[1] ?? []));
+  const ordinary = (name: string, value: string): boolean => {
+    // set twice in the files git merges, or in a config.worktree (which overrides the common
+    // config for that worktree): no ordinary tracking key — one value could hide the other
+    if (merged.worktreeFile || (merged.count.get(name) ?? 0) > 1) return false;
+    const tracking = /^branch\.(.+)\.(remote|merge)$/su.exec(name);
+    if (tracking === null || tracking[1] === ownBranch) return false;
+    return tracking[2] === "remote"
+      ? value === "." || remotes.has(value)
+      : value.startsWith("refs/heads/");
+  };
+  const kept: string[] = [];
+  const tracking: (readonly [string, string])[] = [];
+  for (const [index, [name, value]] of pairs.entries()) {
+    if (ordinary(name, value)) tracking.push([name, value]);
+    else kept.push(entries[index] ?? "");
+  }
+  return { hashed: Buffer.from(kept.join("\0"), "utf8"), tracking };
 }
 
 /** A repository's gitdir and common dir, resolved once and checked. */
@@ -253,38 +301,129 @@ export async function gitMetadataDigest(
     ]),
   ];
   const configs = await Promise.all(configFiles.map(readOnce));
+  // the branch this worktree is on, from its own HEAD: its tracking keys count (another branch's
+  // never name a program — every key is checked against the allowlist above all the same)
+  const headBytes = await readOnce(join(gitDir, "HEAD"));
+  const ownBranch = /^ref: refs\/heads\/(.+)\n?$/su.exec(headBytes?.toString("utf8") ?? "")?.[1];
+  const listed: (readonly string[])[] = [];
   for (const [index, file] of configFiles.entries()) {
-    await refuseUnlistedKeys(file, configs[index]);
+    try {
+      listed.push(await refuseUnlistedKeys(file, configs[index]));
+    } catch (error) {
+      if (!(error instanceof InvalidTargetError) || isInside(file, gitDir)) throw error;
+      throw new InvalidTargetError(`${error.message}${mainRepositoryWarning(commonDir, file)}`);
+    }
   }
+  // how often each key is set across every file git merges for this worktree
+  const count = new Map<string, number>();
+  for (const entry of listed.flat()) {
+    const name = entry.split("\n", 1)[0] ?? "";
+    count.set(name, (count.get(name) ?? 0) + 1);
+  }
+  // the bytes checked are the bytes hashed: each view is the parse of exactly these bytes
+  const configViews = configFiles.map((file, index) =>
+    configs[index] === undefined
+      ? undefined
+      : configViewOf(listed[index] ?? [], ownBranch, {
+          count,
+          worktreeFile: file.endsWith("config.worktree"),
+        }),
+  );
   // every part framed (presence tag, length, raw bytes): a missing file, an empty one and a file
-  // whose bytes look like a frame never encode alike
-  const parts: Buffer[] = [
-    framed(dotGitText),
-    framed(gitDir),
-    framed(commonRefBytes),
-    ...(
-      await Promise.all(
-        [
-          join(gitDir, "gitdir"),
-          join(commonDir, "info/exclude"),
-          join(commonDir, "info/attributes"),
-          join(gitDir, "info/attributes"),
-          // what makes git read other objects than the ones it shows: alternates, grafts, shallow
-          join(commonDir, "objects/info/alternates"),
-          join(commonDir, "objects/info/http-alternates"),
-          join(commonDir, "info/grafts"),
-          join(commonDir, "shallow"),
-        ].map(readOnce),
-      )
-    ).map(framed),
-    ...configs.map(framed),
-    await treeOf(join(commonDir, "hooks")),
-    await treeOf(join(commonDir, "refs/replace")),
-    framed(await packedReplaceRefsOf(commonDir)),
+  // whose bytes look like a frame never encode alike. Each part is named by where it lives, so a
+  // change can say what changed (and whether it is the main repository's)
+  const files = [
+    join(gitDir, "gitdir"),
+    join(commonDir, "info/exclude"),
+    join(commonDir, "info/attributes"),
+    join(gitDir, "info/attributes"),
+    // what makes git read other objects than the ones it shows: alternates, grafts, shallow
+    join(commonDir, "objects/info/alternates"),
+    join(commonDir, "objects/info/http-alternates"),
+    join(commonDir, "info/grafts"),
+    join(commonDir, "shallow"),
   ];
-  const hash = createHash("sha256");
-  for (const part of parts) hash.update(part);
-  return hash.digest("hex");
+  const parts: (readonly [string, Buffer])[] = [
+    [join(worktreePath, ".git"), framed(dotGitText)],
+    [`${gitDir} (the gitdir)`, framed(gitDir)],
+    [join(gitDir, "commondir"), framed(commonRefBytes)],
+    ...(await Promise.all(files.map(readOnce))).map(
+      (bytes, index) => [files[index] ?? "", framed(bytes)] as const,
+    ),
+    ...configViews.map((view, index) => [configFiles[index] ?? "", framed(view?.hashed)] as const),
+    // another branch's ordinary tracking keys: compared only while both sides have them
+    ...configViews.flatMap((view, index) =>
+      (view?.tracking ?? []).map(
+        ([name, value]) =>
+          [`${TRACKING}${configFiles[index] ?? ""} ${name}`, Buffer.from(value, "utf8")] as const,
+      ),
+    ),
+    [join(commonDir, "hooks"), await treeOf(join(commonDir, "hooks"))],
+    [join(commonDir, "refs/replace"), await treeOf(join(commonDir, "refs/replace"))],
+    [join(commonDir, "packed-refs"), framed(await packedReplaceRefsOf(commonDir))],
+  ];
+  return parts
+    .map(([name, bytes]) => `${name}\t${createHash("sha256").update(bytes).digest("hex")}`)
+    .join("\n");
+}
+
+const isInside = (path: string, dir: string): boolean =>
+  path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
+
+/** What the developer is told when the main repository's own git metadata changed. */
+function mainRepositoryWarning(commonDir: string, part: string): string {
+  const checkout = commonDir.endsWith("/.git") ? commonDir.slice(0, -"/.git".length) : commonDir;
+  return ` — the main repository's ${part} changed: do not run git in ${checkout} until it is restored`;
+}
+
+/**
+ * What changed between two metadata digests, for the refusal: the parts that differ, and for a
+ * part of the main repository (its config, hooks, info…) a warning that git must not run there.
+ */
+export function metadataChangeOf(before: string, after: string, gitDir: string): string {
+  const was = digestParts(before);
+  const now = digestParts(after);
+  const common = dirname(dirname(gitDir));
+  return [...new Set([...was.keys(), ...now.keys()])]
+    .filter((name) =>
+      name.startsWith(TRACKING)
+        ? was.has(name) && now.has(name) && was.get(name) !== now.get(name)
+        : was.get(name) !== now.get(name),
+    )
+    .map((name) => {
+      const part = name.startsWith(TRACKING) ? name.slice(TRACKING.length) : name;
+      return isInside(part, common) && !isInside(part, gitDir)
+        ? `${part}${mainRepositoryWarning(common, part)}`
+        : part;
+    })
+    .join("; ");
+}
+
+/**
+ * Whether two metadata digests say the same: every part alike, and every tracking key of another
+ * branch that both have with the same value (one made or deleted meanwhile is no change).
+ */
+export function metadataUnchanged(before: string, after: string): boolean {
+  if (before === after) return true;
+  const was = digestParts(before);
+  const now = digestParts(after);
+  for (const name of new Set([...was.keys(), ...now.keys()])) {
+    if (name.startsWith(TRACKING)) {
+      if (was.has(name) && now.has(name) && was.get(name) !== now.get(name)) return false;
+    } else if (was.get(name) !== now.get(name)) return false;
+  }
+  return true;
+}
+
+const TRACKING = "tracking ";
+
+function digestParts(digest: string): Map<string, string> {
+  return new Map(
+    digest.split("\n").map((line) => {
+      const at = line.lastIndexOf("\t");
+      return [line.slice(0, at), line.slice(at + 1)] as const;
+    }),
+  );
 }
 
 const HASHED_BELOW = 256 * 1024;

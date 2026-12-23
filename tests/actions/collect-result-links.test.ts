@@ -1,10 +1,10 @@
-import { mkdirSync, symlinkSync } from "node:fs";
+import { linkSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CollectResultAction } from "../../src/actions/collect-result.action.js";
 import { BoundaryViolationError } from "../../src/errors/factory-errors.js";
 import { GitWorktreeService } from "../../src/services/git/git-worktree.service.js";
-import { git, standaloneRepo } from "../support/git-fixture.js";
+import { git, scratchDir, standaloneRepo } from "../support/git-fixture.js";
 import { testSettings } from "../support/settings.js";
 
 /** Reached only when the boundary held: collect-result then runs agboss check. */
@@ -67,6 +67,16 @@ describe("collect-result's last boundary check", () => {
     });
     expect(error).toBeInstanceOf(BoundaryViolationError);
     expect((error as BoundaryViolationError).paths.join(" ")).toContain("away");
+  });
+
+  it("refuses a file that is a hard link to one outside the worktree", async () => {
+    const outside = join(scratchDir("sf-outside-"), "config");
+    writeFileSync(outside, "[core]\n");
+    const error = await collect((path) => {
+      linkSync(outside, join(path, "innocent.txt"));
+    });
+    expect(error).toBeInstanceOf(BoundaryViolationError);
+    expect((error as BoundaryViolationError).paths.join(" ")).toContain("innocent.txt");
   });
 
   it("lets ordinary changes through to the check", async () => {
