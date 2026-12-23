@@ -577,6 +577,7 @@ export class SupplierUncheckedWorkflowFinish {}
 ```ts file=sourcing/src/workflows/supplier-check/supplier-check.workflow.ts
 // the child: one supplier; its own failure becomes a result class, so one bad item never cancels the rest
 import { StepError, Workflow, onStart, toAction, toAgent, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { MarkSupplierUncheckedAction } from "../../actions/mark-supplier-unchecked.action.js";
 import { SupplierCheckerAgent } from "../../agents/supplier-checker/supplier-checker.agent.js";
 import { SupplierScoreDto } from "../../dto/supplier-score.dto.js";
@@ -591,7 +592,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "supplier-check-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(SupplierCheckWorkflowStart)
       .toAgent(SupplierCheckerAgent)
@@ -837,6 +838,7 @@ import {
   toWorkflow,
   Ttl,
 } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { WorkflowStartTextDto } from "@agboss/core/dto";
 import { minutes, seconds } from "@agboss/core/units";
 import { PriceReviewAgent } from "../../agents/price-review/price-review.agent.js";
@@ -861,7 +863,7 @@ import { SourcingWorkflowStart } from "./sourcing.workflow-start.js";
   defaults: { actions: { timeout: seconds(30) } },
   name: "sourcing-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(SourcingWorkflowStart)
       .toAgent(SupplierFinderAgent)
@@ -1220,6 +1222,7 @@ export class HelpdeskWorkflowFinish {}
 
 ```ts file=helpdesk/src/workflows/helpdesk/helpdesk.workflow.ts
 import { Workflow, onStart, toAgent, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { WorkflowStartTextDto } from "@agboss/core/dto";
 import { BillingDeskA2AAgent } from "../../a2a/billing-desk.a2a-agent.js";
 import { HelpdeskAgent } from "../../agents/helpdesk/helpdesk.agent.js";
@@ -1232,7 +1235,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "helpdesk-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(HelpdeskWorkflowStart)
       .toAgent(HelpdeskAgent)
@@ -1896,6 +1899,7 @@ The workflow:
 
 ```ts file=loans/src/workflows/loan/loan.workflow.ts
 import { StepError, Workflow, onStart, toAction, toAgent, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { ReleaseFundsAction } from "../../actions/release-funds.action.js";
 import { ReserveFundsAction } from "../../actions/reserve-funds.action.js";
 import { SendLoanOfferAction } from "../../actions/send-loan-offer.action.js";
@@ -1915,7 +1919,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "loan-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(LoanWorkflowStart)
       .toAgent(UnderwriterAgent)

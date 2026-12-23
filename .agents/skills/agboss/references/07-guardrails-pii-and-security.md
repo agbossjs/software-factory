@@ -359,6 +359,7 @@ export class ClinicWorkflowFinish {}
 
 ```ts file=src/clinic/workflows/clinic/clinic.workflow.ts
 import { Workflow, onStart, toAgent, toRouter, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { BillingAgent } from "../../agents/billing/billing.agent.js";
 import { ClinicAgent } from "../../agents/clinic/clinic.agent.js";
 import { PatientMessageDto } from "../../dto/patient-message.dto.js";
@@ -372,7 +373,7 @@ import { ClinicWorkflowStart } from "./clinic.workflow-start.js";
 @Workflow({
   name: "clinic-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(ClinicWorkflowStart)
       .toRouter(ClinicRouter)
@@ -581,6 +582,7 @@ asserts it. A policy's `secret` or the storage's `piiSecret` whose variable is u
 | `[guardrail.not-a-guardrail]` / `[pii.not-a-policy]`                | a class without the decorator in a list → decorate it                                                                      |
 | `[pii.conflicting-rules]`                                           | two policies give one kind different actions → one action per kind                                                         |
 | `[pii.duplicate-target]`                                            | one policy names a kind or a group in two rules → one rule per target                                                      |
+| `[pii.timeout-invalid]`                                             | a custom `@PiiPolicy`'s `timeout` is not a positive duration up to a day                                                   |
 | `[pii.missing-refusal]` / `[pii.unused-refusal]`                    | `block()` without `refusal(kind)` / a `refusal` nobody uses                                                                |
 | `[pii.kind-needs-model]`                                            | a kind without a format and no `model` → add it, or drop the kind                                                          |
 | `[pii.original-file]` / `[pii.redacted-needs-kinds]`                | `FileView.Original` under a masking policy / `Redacted` under your own detector → see Files above                          |

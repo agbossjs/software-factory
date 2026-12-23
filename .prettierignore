@@ -7,3 +7,5 @@ package-lock.json
 .factory/
 # flow chains are one call per line (eslint @stylistic/newline-per-chained-call); prettier would join them
 **/*.workflow.ts
+.packed
+.agboss-source/
