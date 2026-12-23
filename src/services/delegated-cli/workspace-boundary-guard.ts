@@ -10,7 +10,9 @@ export interface WorkspaceSnapshot {
   readonly head: string;
   readonly metadata: string;
   readonly ignored: Readonly<Record<string, string>>;
-  readonly gitlinks: readonly string[];
+  /** The submodule entries of the index, and of HEAD's tree: path → object id. */
+  readonly gitlinks: Readonly<Record<string, string>>;
+  readonly headGitlinks: Readonly<Record<string, string>>;
 }
 
 export interface BoundaryInspection {
@@ -53,6 +55,7 @@ export class WorkspaceBoundaryGuard {
       metadata,
       ignored: await this.reads.ignoredSignature(worktreePath),
       gitlinks: await this.reads.gitlinks(worktreePath),
+      headGitlinks: await this.reads.treeGitlinks(worktreePath, "HEAD"),
     };
   }
 
@@ -99,16 +102,22 @@ export class WorkspaceBoundaryGuard {
     const changed = [
       ...new Set([...status.map((entry) => entry.path), ...committed, ...ignored]),
     ].sort();
-    // a submodule entry the session added: git would enter it later
-    const before = new Set(snapshot.gitlinks);
-    const gitlinks = (await this.reads.gitlinks(snapshot.worktreePath)).filter(
-      (path) => !before.has(path),
-    );
+    // a submodule entry added, repointed or removed — in the index, or committed and the index
+    // reset afterwards (HEAD's tree against the snapshot's): git would enter it later
+    const gitlinks = [
+      ...new Set([
+        ...changedBetween(snapshot.gitlinks, await this.reads.gitlinks(snapshot.worktreePath)),
+        ...changedBetween(
+          snapshot.headGitlinks,
+          await this.reads.treeGitlinks(snapshot.worktreePath, "HEAD"),
+        ),
+      ]),
+    ].sort();
     return {
       changed: [...new Set([...changed, ...gitlinks])].sort(),
       violations: [
         ...violations(changed, this.policy),
-        ...gitlinks.map((path) => `${path} (a submodule entry added to the index)`),
+        ...gitlinks.map((path) => `${path} (a submodule entry added, repointed or removed)`),
       ],
       tampered: false,
     };

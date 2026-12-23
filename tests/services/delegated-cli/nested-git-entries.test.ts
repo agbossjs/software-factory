@@ -88,7 +88,46 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
     const head = git(path, "rev-parse", "HEAD").trim();
     git(path, "update-index", "--add", "--cacheinfo", `160000,${head},sub`);
     const inspection = await guard.inspect(snapshot);
-    expect(inspection.violations).toContain("sub (a submodule entry added to the index)");
+    expect(inspection.violations).toContain("sub (a submodule entry added, repointed or removed)");
+  });
+
+  /** A worktree whose HEAD already holds a submodule entry `sub`, clean. */
+  async function withSubmodule() {
+    const made = await worktree();
+    const head = git(made.path, "rev-parse", "HEAD").trim();
+    git(made.path, "update-index", "--add", "--cacheinfo", `160000,${head},sub`);
+    git(made.path, "commit", "-q", "-m", "a submodule");
+    const other = git(made.path, "commit-tree", "HEAD^{tree}", "-m", "another commit").trim();
+    return { ...made, other };
+  }
+
+  it("a submodule entry repointed to another commit is a violation", async () => {
+    const { guard, path, other } = await withSubmodule();
+    const snapshot = await guard.snapshot(path);
+    git(path, "update-index", "--cacheinfo", `160000,${other},sub`);
+    expect((await guard.inspect(snapshot)).violations).toContain(
+      "sub (a submodule entry added, repointed or removed)",
+    );
+  });
+
+  it("a submodule entry removed is a violation", async () => {
+    const { guard, path } = await withSubmodule();
+    const snapshot = await guard.snapshot(path);
+    git(path, "rm", "-q", "--cached", "sub");
+    expect((await guard.inspect(snapshot)).violations).toContain(
+      "sub (a submodule entry added, repointed or removed)",
+    );
+  });
+
+  it("a repointed submodule committed, the index reset afterwards, is still a violation", async () => {
+    const { guard, path, other } = await withSubmodule();
+    const snapshot = await guard.snapshot(path);
+    git(path, "update-index", "--cacheinfo", `160000,${other},sub`);
+    git(path, "commit", "-q", "-m", "repoint");
+    git(path, "read-tree", snapshot.head);
+    expect((await guard.inspect(snapshot)).violations).toContain(
+      "sub (a submodule entry added, repointed or removed)",
+    );
   });
 
   it("a worktree that already holds one is refused before the session", async () => {

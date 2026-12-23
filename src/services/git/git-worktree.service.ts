@@ -13,6 +13,16 @@ import { gitMetadataDigest, signatureOf } from "./git-integrity.js";
 import { runGit, SAFE_DIFF_FLAGS } from "./run-git.js";
 import { branchOf, worktreePathOf } from "./worktree-path.js";
 
+/** `path → object id` of the submodule entries (mode 160000) of a NUL-separated listing. */
+function gitlinksOf(listing: string, line: RegExp): Readonly<Record<string, string>> {
+  const links: Record<string, string> = {};
+  for (const entry of listing.split("\0")) {
+    const match = line.exec(entry);
+    if (match?.[1] !== undefined && match[2] !== undefined) links[match[2]] = match[1];
+  }
+  return links;
+}
+
 /** Whether `git rev-parse --verify` finds the ref. */
 const hasRef = (cwd: string, ref: string): Promise<boolean> =>
   runGit(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).then(
@@ -155,14 +165,16 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
     await removeNestedGitEntries(worktreePath);
   }
 
-  async gitlinks(worktreePath: string): Promise<readonly string[]> {
+  async gitlinks(worktreePath: string): Promise<Readonly<Record<string, string>>> {
+    // "160000 <oid> <stage>\t<path>"
     const out = await runGit(worktreePath, ["ls-files", "--stage", "-z"]);
-    return out
-      .split("\0")
-      .filter((line) => line.startsWith("160000 "))
-      .map((line) => line.split("\t", 2)[1] ?? "")
-      .filter((path) => path !== "")
-      .sort();
+    return gitlinksOf(out, /^160000 ([0-9a-f]+) \d+\t(.+)$/su);
+  }
+
+  async treeGitlinks(worktreePath: string, ref: string): Promise<Readonly<Record<string, string>>> {
+    // "160000 commit <oid>\t<path>"
+    const out = await runGit(worktreePath, ["ls-tree", "-r", "-z", "--full-tree", ref]);
+    return gitlinksOf(out, /^160000 commit ([0-9a-f]+)\t(.+)$/su);
   }
 
   nestedGitEntries(worktreePath: string): Promise<readonly NestedGitEntry[]> {
