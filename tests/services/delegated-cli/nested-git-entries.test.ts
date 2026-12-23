@@ -91,11 +91,11 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
     expect(inspection.violations).toContain("sub (a submodule entry added, repointed or removed)");
   });
 
-  /** A worktree whose HEAD already holds a submodule entry `sub`, clean. */
-  async function withSubmodule() {
+  /** A worktree whose HEAD already holds a submodule entry `name`, clean. */
+  async function withSubmodule(name = "sub") {
     const made = await worktree();
     const head = git(made.path, "rev-parse", "HEAD").trim();
-    git(made.path, "update-index", "--add", "--cacheinfo", `160000,${head},sub`);
+    git(made.path, "update-index", "--add", "--cacheinfo", `160000,${head},${name}`);
     git(made.path, "commit", "-q", "-m", "a submodule");
     const other = git(made.path, "commit-tree", "HEAD^{tree}", "-m", "another commit").trim();
     return { ...made, other };
@@ -116,6 +116,22 @@ describe("a .git entry below the worktree's root (git shows none of them)", () =
     git(path, "rm", "-q", "--cached", "sub");
     expect((await guard.inspect(snapshot)).violations).toContain(
       "sub (a submodule entry added, repointed or removed)",
+    );
+  });
+
+  it("a submodule entry named __proto__ is compared like any other", async () => {
+    const { guard, path, other } = await withSubmodule("__proto__");
+    const snapshot = await guard.snapshot(path);
+    git(path, "update-index", "--cacheinfo", `160000,${other},__proto__`);
+    git(path, "commit", "-q", "-m", "repoint");
+    expect((await guard.inspect(snapshot)).violations).toContain(
+      "__proto__ (a submodule entry added, repointed or removed)",
+    );
+    const again = await withSubmodule("__proto__");
+    const before = await again.guard.snapshot(again.path);
+    git(again.path, "rm", "-q", "--cached", "__proto__");
+    expect((await again.guard.inspect(before)).violations).toContain(
+      "__proto__ (a submodule entry added, repointed or removed)",
     );
   });
 

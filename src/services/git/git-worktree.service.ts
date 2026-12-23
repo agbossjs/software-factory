@@ -15,12 +15,13 @@ import { branchOf, worktreePathOf } from "./worktree-path.js";
 
 /** `path → object id` of the submodule entries (mode 160000) of a NUL-separated listing. */
 function gitlinksOf(listing: string, line: RegExp): Readonly<Record<string, string>> {
-  const links: Record<string, string> = {};
+  // own properties, whatever the path is called (`__proto__` included): never an assignment
+  const pairs: [string, string][] = [];
   for (const entry of listing.split("\0")) {
     const match = line.exec(entry);
-    if (match?.[1] !== undefined && match[2] !== undefined) links[match[2]] = match[1];
+    if (match?.[1] !== undefined && match[2] !== undefined) pairs.push([match[2], match[1]]);
   }
-  return links;
+  return Object.fromEntries(pairs);
 }
 
 /** Whether `git rev-parse --verify` finds the ref. */
