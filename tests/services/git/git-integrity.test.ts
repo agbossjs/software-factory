@@ -1,14 +1,25 @@
-import { appendFileSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { execFileSync } from "node:child_process";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InvalidTargetError } from "../../../src/errors/factory-errors.js";
 import {
   changedBetween,
+  framed,
   gitMetadataDigest,
   signatureOf,
 } from "../../../src/services/git/git-integrity.js";
-import { runGit } from "../../../src/services/git/run-git.js";
+import { runGit, sanitizedGitEnv } from "../../../src/services/git/run-git.js";
 import { git, scratchDir, standaloneRepo } from "../../support/git-fixture.js";
 
 /** Runs around git's parse of a config: lets a test swap the file on disk while the check runs. */
@@ -147,6 +158,89 @@ describe("a config file is read once: the bytes checked are the bytes hashed", (
       writeFileSync(config, plain);
     };
     await expect(gitMetadataDigest(repo.root)).rejects.toBeInstanceOf(InvalidTargetError);
+  });
+});
+
+describe("what else steers the objects git shows is in the digest", () => {
+  it.each([
+    [
+      "a replace ref",
+      "refs/replace/0123456789012345678901234567890123456789",
+      "0123456789012345678901234567890123456789\n",
+    ],
+    [
+      "a packed replace ref",
+      "packed-refs",
+      "0123456789012345678901234567890123456789 refs/replace/0123456789012345678901234567890123456789\n",
+    ],
+    ["an alternate object store", "objects/info/alternates", "/elsewhere/objects\n"],
+    ["a graft", "info/grafts", "0123456789012345678901234567890123456789\n"],
+    ["a shallow file", "shallow", "0123456789012345678901234567890123456789\n"],
+    ["a new hook", "hooks/post-checkout", "#!/bin/sh\n"],
+  ])("%s changes it", async (_name, path, content) => {
+    const repo = standaloneRepo();
+    const before = await gitMetadataDigest(repo.root);
+    mkdirSync(dirname(join(repo.root, ".git", path)), { recursive: true });
+    writeFileSync(join(repo.root, ".git", path), content);
+    expect(await gitMetadataDigest(repo.root)).not.toBe(before);
+  });
+
+  it("a FIFO among the hooks refuses the repository instead of hanging the factory", async () => {
+    const repo = standaloneRepo();
+    execFileSync("mkfifo", [join(repo.root, ".git/hooks/pre-commit")]);
+    await expect(gitMetadataDigest(repo.root)).rejects.toBeInstanceOf(InvalidTargetError);
+  });
+
+  it("a missing directory and an empty one are told apart", async () => {
+    const repo = standaloneRepo();
+    const before = await gitMetadataDigest(repo.root);
+    mkdirSync(join(repo.root, ".git/refs/replace"), { recursive: true });
+    expect(await gitMetadataDigest(repo.root)).not.toBe(before);
+  });
+
+  it("a directory that cannot be listed refuses the repository", async () => {
+    const repo = standaloneRepo();
+    const hooks = join(repo.root, ".git/hooks");
+    chmodSync(hooks, 0o000);
+    try {
+      await expect(gitMetadataDigest(repo.root)).rejects.toBeInstanceOf(InvalidTargetError);
+    } finally {
+      chmodSync(hooks, 0o755);
+    }
+  });
+
+  it("two hooks and one hook whose text spells both never hash alike", async () => {
+    const repo = standaloneRepo();
+    const hooks = join(repo.root, ".git/hooks");
+    for (const name of readdirSync(hooks)) rmSync(join(hooks, name));
+    writeFileSync(join(hooks, "a"), "x");
+    writeFileSync(join(hooks, "b"), "y");
+    const two = await gitMetadataDigest(repo.root);
+    rmSync(join(hooks, "b"));
+    writeFileSync(join(hooks, "a"), "x\nb=y");
+    expect(await gitMetadataDigest(repo.root)).not.toBe(two);
+  });
+
+  it("a hook made executable changes it", async () => {
+    const repo = standaloneRepo();
+    writeFileSync(join(repo.root, ".git/hooks/pre-push"), "#!/bin/sh\n", { mode: 0o644 });
+    const before = await gitMetadataDigest(repo.root);
+    chmodSync(join(repo.root, ".git/hooks/pre-push"), 0o755);
+    expect(await gitMetadataDigest(repo.root)).not.toBe(before);
+  });
+
+  it("frames each part: present or not, its length, its bytes", () => {
+    expect(framed(undefined).equals(framed(""))).toBe(false);
+    expect(framed("<missing>").equals(framed(undefined))).toBe(false);
+    expect(
+      Buffer.concat([framed("ab"), framed("c")]).equals(Buffer.concat([framed("a"), framed("bc")])),
+    ).toBe(false);
+  });
+
+  it("git runs with no replace objects and no grafts", () => {
+    const env = sanitizedGitEnv({ PATH: "/usr/bin" });
+    expect(env["GIT_NO_REPLACE_OBJECTS"]).toBe("1");
+    expect(env["GIT_GRAFT_FILE"]).toBe("/dev/null");
   });
 });
 

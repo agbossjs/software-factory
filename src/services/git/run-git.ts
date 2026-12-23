@@ -26,6 +26,9 @@ export function sanitizedGitEnv(source: NodeJS.ProcessEnv): Record<string, strin
   env["GIT_ATTR_NOSYSTEM"] = "1";
   env["GIT_TERMINAL_PROMPT"] = "0";
   env["GIT_OPTIONAL_LOCKS"] = "0";
+  // a replace ref or a graft would make git show other objects than the ones that are there
+  env["GIT_NO_REPLACE_OBJECTS"] = "1";
+  env["GIT_GRAFT_FILE"] = "/dev/null";
   return env;
 }
 

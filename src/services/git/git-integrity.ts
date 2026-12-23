@@ -1,12 +1,10 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readFile, readdir } from "node:fs/promises";
+import { lstat, open, readdir } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { InvalidTargetError } from "../../errors/factory-errors.js";
 import { isPlainGitConfigKey } from "./git-config-allowlist.js";
 import { runGit } from "./run-git.js";
-
-const read = (path: string): Promise<string> => readFile(path, "utf8").catch(() => "<missing>");
 
 /**
  * The bytes of `path`, read once through one handle opened without following a link (`undefined`
@@ -14,6 +12,13 @@ const read = (path: string): Promise<string> => readFile(path, "utf8").catch(() 
  * file cannot be swapped between the check and the hash.
  */
 async function readOnce(path: string): Promise<Buffer | undefined> {
+  return (await readWithMode(path))?.bytes;
+}
+
+/** `readOnce`, with the file's mode from the same handle. */
+async function readWithMode(
+  path: string,
+): Promise<{ readonly bytes: Buffer; readonly mode: number } | undefined> {
   let handle;
   try {
     handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -27,10 +32,11 @@ async function readOnce(path: string): Promise<Buffer | undefined> {
     );
   }
   try {
-    if (!(await handle.stat()).isFile()) {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
       throw new InvalidTargetError(`"${path}" is not a regular file: refused`);
     }
-    return await handle.readFile();
+    return { bytes: await handle.readFile(), mode: stat.mode };
   } finally {
     await handle.close();
   }
@@ -48,12 +54,71 @@ async function gitDirOf(worktreePath: string): Promise<{ gitDir: string; dotGitT
   return { gitDir: isAbsolute(pointer) ? pointer : resolve(worktreePath, pointer), dotGitText };
 }
 
-async function hooksOf(commonDir: string): Promise<string> {
-  const names = await readdir(join(commonDir, "hooks")).catch(() => [] as string[]);
-  const parts = await Promise.all(
-    names.sort().map(async (name) => `${name}=${await read(join(commonDir, "hooks", name))}`),
+/**
+ * One part of the digest, framed so no two different inputs encode alike: a presence tag
+ * (`0` missing, `1` present), then the length, then the raw bytes.
+ */
+export function framed(bytes: Buffer | string | undefined): Buffer {
+  if (bytes === undefined) return Buffer.from("0");
+  const body = typeof bytes === "string" ? Buffer.from(bytes, "utf8") : bytes;
+  return Buffer.concat([Buffer.from(`1${String(body.length)}:`), body]);
+}
+
+const sha256 = (bytes: Buffer): Buffer => createHash("sha256").update(bytes).digest();
+
+/**
+ * Every entry below `dir`, one framed record each — its name, its type, its mode and the SHA-256
+ * of its bytes (read once, without following a link or blocking on a FIFO) — for a hooks
+ * directory and `refs/replace`. A missing directory and an empty one encode differently; a link,
+ * a special file, or a directory that cannot be listed refuses the repository.
+ */
+async function treeOf(dir: string): Promise<Buffer> {
+  const stat = await lstat(dir).catch((error: unknown) => {
+    if ((error as { code?: unknown }).code === "ENOENT") return undefined;
+    throw new InvalidTargetError(`"${dir}" cannot be read: refused`);
+  });
+  if (stat === undefined) return framed(undefined);
+  if (!stat.isDirectory()) throw new InvalidTargetError(`"${dir}" is not a directory: refused`);
+  const records: Buffer[] = [];
+  const walk = async (prefix: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(join(dir, prefix), { withFileTypes: true });
+    } catch {
+      throw new InvalidTargetError(`"${join(dir, prefix)}" cannot be listed: refused`);
+    }
+    for (const entry of entries.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0))) {
+      const name = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        records.push(framed(name), framed("d"));
+        await walk(name);
+        continue;
+      }
+      const file = await readWithMode(join(dir, name));
+      if (file === undefined) continue;
+      records.push(
+        framed(name),
+        framed("f"),
+        framed(file.mode.toString(8)),
+        framed(sha256(file.bytes)),
+      );
+    }
+  };
+  await walk("");
+  return framed(Buffer.concat(records));
+}
+
+/** The replace refs of `packed-refs`: a replaced object hides what `status` and `diff` show. */
+async function packedReplaceRefsOf(commonDir: string): Promise<Buffer | undefined> {
+  const bytes = await readOnce(join(commonDir, "packed-refs"));
+  if (bytes === undefined) return undefined;
+  return Buffer.from(
+    bytes
+      .toString("utf8")
+      .split("\n")
+      .filter((line) => line.includes("refs/replace/"))
+      .join("\n"),
   );
-  return parts.join("\n");
 }
 
 /**
@@ -105,25 +170,34 @@ export async function gitMetadataDigest(worktreePath: string): Promise<string> {
   for (const [index, file] of configFiles.entries()) {
     await refuseUnlistedKeys(file, configs[index]);
   }
-  const parts: (string | Buffer)[] = [
-    dotGitText,
-    gitDir,
-    commonRefBytes ?? "<missing>",
-    ...(await Promise.all(
-      [
-        join(gitDir, "gitdir"),
-        join(commonDir, "info/exclude"),
-        join(commonDir, "info/attributes"),
-        join(gitDir, "info/attributes"),
-      ].map(read),
-    )),
-    // the raw bytes, not a decoded text: two different files never hash alike
-    ...configs.map((bytes) => bytes ?? "<missing>"),
-    await hooksOf(commonDir),
+  // every part framed (presence tag, length, raw bytes): a missing file, an empty one and a file
+  // whose bytes look like a frame never encode alike
+  const parts: Buffer[] = [
+    framed(dotGitText),
+    framed(gitDir),
+    framed(commonRefBytes),
+    ...(
+      await Promise.all(
+        [
+          join(gitDir, "gitdir"),
+          join(commonDir, "info/exclude"),
+          join(commonDir, "info/attributes"),
+          join(gitDir, "info/attributes"),
+          // what makes git read other objects than the ones it shows: alternates, grafts, shallow
+          join(commonDir, "objects/info/alternates"),
+          join(commonDir, "objects/info/http-alternates"),
+          join(commonDir, "info/grafts"),
+          join(commonDir, "shallow"),
+        ].map(readOnce),
+      )
+    ).map(framed),
+    ...configs.map(framed),
+    await treeOf(join(commonDir, "hooks")),
+    await treeOf(join(commonDir, "refs/replace")),
+    framed(await packedReplaceRefsOf(commonDir)),
   ];
   const hash = createHash("sha256");
-  // length-prefixed: a NUL inside one part cannot shift bytes into the next
-  for (const part of parts) hash.update(`${String(Buffer.byteLength(part))}:`).update(part);
+  for (const part of parts) hash.update(part);
   return hash.digest("hex");
 }
 
