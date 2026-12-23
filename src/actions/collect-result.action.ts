@@ -22,6 +22,7 @@ import { HeavySlotService } from "../services/heavy-slot/heavy-slot.service.js";
 import { join } from "node:path";
 import { BoundaryViolationError, InvalidTargetError } from "../errors/factory-errors.js";
 import { violations } from "../services/workspace/boundary-policy.js";
+import { metadataChangeOf, metadataUnchanged } from "../services/git/git-integrity.js";
 import { policyOf } from "../tools/execution-workspace.js";
 
 const MAX_PATCH_CHARS = 200_000;
@@ -89,6 +90,7 @@ export class CollectResultAction implements ActionHandler<CollectResultAction> {
       this.gitWrites.removeWorktree({
         repoPath: input.task.target.repoPath,
         executionId: this.context.root.executionId,
+        gitDir: input.worktree.gitDir,
       }),
     );
     return {
@@ -103,13 +105,20 @@ export class CollectResultAction implements ActionHandler<CollectResultAction> {
   async #refuseTampered(worktree: WorktreeRef, made: string): Promise<void> {
     const nested = await this.gitReads.nestedGitEntries(worktree);
     const digest = await this.gitReads.metadataDigest(worktree).catch((error: unknown) => {
-      if (error instanceof InvalidTargetError) return undefined;
+      if (error instanceof InvalidTargetError) return error;
       throw error;
     });
-    if (nested.length === 0 && digest === made) return;
+    const unchanged = typeof digest === "string" && metadataUnchanged(made, digest);
+    if (nested.length === 0 && unchanged) return;
+    const what =
+      typeof digest === "string" ? metadataChangeOf(made, digest, worktree.gitDir) : digest.message;
     const refusal = new BoundaryViolationError([
-      ...(digest === made ? [] : [".git (the worktree's git metadata changed)"]),
-      ...nested.map((entry) => `${entry.path} (a .git entry inside the worktree)`),
+      ...(unchanged ? [] : [`.git (the worktree's git metadata changed: ${what})`]),
+      ...nested.map((entry) =>
+        entry.unreadable === true
+          ? `${entry.path} (a directory that cannot be read)`
+          : `${entry.path} (a .git entry inside the worktree)`,
+      ),
     ]);
     try {
       // no git command in a tampered tree: the files go by file-system operations only

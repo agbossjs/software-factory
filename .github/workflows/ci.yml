@@ -54,6 +54,9 @@ jobs:
           path: |
             .packed/manifest.json
             .packed/*.tgz
+          # .packed is a hidden directory: upload-artifact leaves those out unless told
+          include-hidden-files: true
+          if-no-files-found: error
           retention-days: 3
 
   check:

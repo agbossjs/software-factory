@@ -15,7 +15,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { request as httpsRequest } from "node:https";
 import { fileURLToPath } from "node:url";
 // the .ts extension: the proxy container runs these files with Node's type stripping
-import { allowedBetas, requestProblem, type ModelFlavor } from "./model-request-policy.ts";
+import { allowedBetas, checkedRequest, type ModelFlavor } from "./model-request-policy.ts";
 
 /** How the proxy presents the real credential upstream. */
 export type UpstreamAuth = "x-api-key" | "bearer" | "bearer-oauth";
@@ -42,7 +42,7 @@ const IDLE_MS = 5 * 60_000;
 
 /** Request headers passed upstream: content negotiation and the vendor's own protocol headers. */
 const FORWARDED_HEADER =
-  /^(?:content-type|accept|accept-encoding|user-agent|anthropic-(?!api-key).+|openai-(?:beta|organization|project)|x-stainless-.+|idempotency-key|x-request-id)$/u;
+  /^(?:accept|accept-encoding|user-agent|anthropic-version|anthropic-beta|x-stainless-[a-z0-9-]+|idempotency-key|x-request-id)$/u;
 
 /** Response headers never passed back. */
 const DROPPED_RESPONSE_HEADER =
@@ -137,6 +137,8 @@ export function upstreamHeaders(
     if (value === undefined || !FORWARDED_HEADER.test(name)) continue;
     headers[name] = Array.isArray(value) ? value.join(", ") : value;
   }
+  // the body is the proxy's own serialization: its type is the proxy's to say
+  headers["content-type"] = "application/json";
   // only the betas of the model call itself (MCP connectors, code execution, files are betas)
   const beta = allowedBetas(headers["anthropic-beta"]);
   if (beta === undefined) delete headers["anthropic-beta"];
@@ -236,14 +238,26 @@ function forward(
   request.on("error", () => response.destroy());
   request.on("end", () => {
     if (size > MAX_BODY_BYTES) return;
-    const body = Buffer.concat(chunks);
-    const path = (request.url ?? "/").split("?", 1)[0] ?? "/";
-    const problem = requestProblem(settings.flavor, path, body, settings.model);
-    if (problem !== undefined) {
-      refuse(response, 403, `the request asks the model API for ${problem}`, request, logRefusal);
-      return;
+    // nothing a request holds may throw out of here: in os-sandbox this is the factory's process
+    try {
+      const path = (request.url ?? "/").split("?", 1)[0] ?? "/";
+      const checked = checkedRequest(settings.flavor, path, Buffer.concat(chunks), settings.model);
+      if ("problem" in checked) {
+        refuse(
+          response,
+          403,
+          `the request asks the model API for ${checked.problem}`,
+          request,
+          logRefusal,
+        );
+        return;
+      }
+      sendUpstreamRequest(logRefusal, request, response, settings, send, checked.forward);
+    } catch {
+      if (!response.headersSent) {
+        refuse(response, 400, "the request could not be checked", request, logRefusal);
+      } else response.destroy();
     }
-    sendUpstreamRequest(logRefusal, request, response, settings, send, body);
   });
 }
 
@@ -255,7 +269,10 @@ function sendUpstreamRequest(
   send: SendUpstream,
   body: Buffer,
 ): void {
-  const target = new URL(request.url ?? "/", settings.upstream);
+  // the path the route matched, and of the query only the SDK's `beta=true`
+  const [path = "/", query = ""] = (request.url ?? "/").split("?", 2);
+  const beta = new URLSearchParams(query).get("beta") === "true";
+  const target = new URL(`${path}${beta ? "?beta=true" : ""}`, settings.upstream);
   const upstream = send(
     target,
     {
@@ -312,6 +329,11 @@ export function createModelProxy(
       }
       if (!sameToken(presentedToken(request), settings.runToken)) {
         refuse(response, 401, "the run's token is missing or wrong", request, logRefusal);
+        return;
+      }
+      const type = (request.headers["content-type"] ?? "").split(";", 1)[0]?.trim().toLowerCase();
+      if (type !== "application/json") {
+        refuse(response, 415, "a model call's body is JSON", request, logRefusal);
         return;
       }
       if (inFlight >= MAX_IN_FLIGHT) {

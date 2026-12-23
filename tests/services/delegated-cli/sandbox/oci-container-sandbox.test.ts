@@ -333,6 +333,7 @@ describe("OciContainerSandbox fails closed", () => {
       clock: new RealClock(),
       source: { PATH: binWith("docker"), ANTHROPIC_API_KEY: "sk-real" },
       newId: () => "s1",
+      owner: "host:1:start",
       caseSensitive: () => Promise.resolve(true),
     });
     await expect(box.prepare(LAUNCH(join(wt, "app")), claude(wt))).rejects.toBeInstanceOf(
@@ -519,6 +520,37 @@ describe("leftovers of a factory that is gone", () => {
       "rm --force sf-reused-cli",
       "network rm sf-old-net",
     ]);
+  });
+
+  it("a label whose start time was unknown is never taken for a gone factory", async () => {
+    const fake = fakeRunner((args) => {
+      const asked = lstart(args);
+      if (asked !== undefined) return asked;
+      if (args[0] === "ps" && args.includes("--filter")) {
+        return ok(`sf-unknown-cli\t${hostname()}:${String(process.pid)}:unknown\n`);
+      }
+      return DEFAULT;
+    });
+    await sandbox(fake, { PATH: binWith("docker") }).ensureAvailable();
+    expect(fake.calls.filter((call) => call.args[0] === "rm")).toEqual([]);
+  });
+
+  it("no container starts when this factory's own start time cannot be read", async () => {
+    const fake = fakeRunner((args) =>
+      args[0] === "-o" && args[1] === "lstart=" ? failed("") : DEFAULT,
+    );
+    const wt = worktree();
+    const box = new OciContainerSandbox(SETTINGS, {
+      run: fake.run,
+      start: fake.start,
+      clock: new RealClock(),
+      source: { PATH: binWith("docker"), ANTHROPIC_API_KEY: "k" },
+      caseSensitive: () => Promise.resolve(true),
+    });
+    const refused = await box.prepare(LAUNCH(join(wt, "app")), claude(wt)).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(FactorySandboxUnavailableError);
+    expect(String(refused)).toContain("start time");
+    expect(fake.started).toEqual([]);
   });
 
   it("one that cannot be removed refuses the run", async () => {
