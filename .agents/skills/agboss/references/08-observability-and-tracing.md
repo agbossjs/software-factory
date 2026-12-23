@@ -122,6 +122,7 @@ export class DeskWorkflowFinish {}
 
 ```ts file=src/desk/workflows/desk/desk.workflow.ts
 import { Workflow, onStart, toAgent, toAction, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { WorkflowStartTextDto } from "@agboss/core/dto";
 import { OpenTicketAction } from "../../actions/open-ticket.action.js";
 import { DeskAgent } from "../../agents/desk/desk.agent.js";
@@ -133,7 +134,7 @@ import { DeskWorkflowStart } from "./desk.workflow-start.js";
 @Workflow({
   name: "desk-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(DeskWorkflowStart)
       .toAgent(DeskAgent)

@@ -104,6 +104,33 @@ describe("the delegated-cli cage: layer 1, the path boundary", () => {
     ["an npm config", "app-a/.npmrc"],
     ["a skill", "app-a/.agents/skills/evil/SKILL.md"],
     ["a rule", "app-a/.agents/rules/x.md"],
+    [
+      "a dev container (initializeCommand runs on the host)",
+      "app-a/.devcontainer/devcontainer.json",
+    ],
+    ["an IDE's run configuration", "app-a/.idea/workspace.xml"],
+    ["a git hook manager's hook", "app-a/.husky/pre-commit"],
+    ["a pre-commit config", "app-a/.pre-commit-config.yaml"],
+    ["a yarn config (yarnPath)", "app-a/.yarnrc.yml"],
+    ["a pnpm hook file", "app-a/.pnpmfile.cjs"],
+    ["a mise config", "app-a/mise.toml"],
+    ["a hidden mise config", "app-a/.mise.toml"],
+    ["a single-file dev container", "app-a/.devcontainer.json"],
+    ["a mise config per environment", "app-a/mise.local.toml"],
+    ["a hidden mise config per environment", "app-a/.mise.dev.toml"],
+    ["a mise config under .config", "app-a/.config/mise.toml"],
+    ["a mise config directory under .config", "app-a/.config/mise/config.toml"],
+    ["a .mise directory", "app-a/.mise/config.toml"],
+    ["a mise directory's config", "app-a/mise/config.toml"],
+    ["a classic yarn config", "app-a/.yarnrc"],
+    ["yarn's directory (releases, plugins)", "app-a/.yarn/releases/yarn.cjs"],
+    ["a pnpm workspace file", "pnpm-workspace.yaml"],
+    ["a pnpm hook module", "app-a/.pnpmfile.mjs"],
+    ["a lefthook config", "app-a/lefthook.yml"],
+    ["a hidden lefthook config", "app-a/.lefthook.toml"],
+    ["a local lefthook config", "app-a/lefthook-local.yml"],
+    ["a hidden local lefthook config", "app-a/.lefthook-local.json"],
+    ["lefthook's directory", "app-a/.lefthook/pre-commit/x.sh"],
   ])(
     "reverts %s: BoundaryViolation, a clean worktree, the digest says boundary-violation",
     async (_name, file) => {
@@ -551,8 +578,8 @@ describe("the delegated-cli cage: the closed git scope", () => {
   it("refuses a repository whose config names a program (filter, diff, fsmonitor, include)", async () => {
     const repo = standaloneRepo();
     appendFileSync(join(repo.root, ".git/config"), '[filter "x"]\n\tclean = touch /tmp/pwned\n');
-    const harness = await cageHarness(repo, finished);
-    await expect(harness.run()).rejects.toBeInstanceOf(InvalidTargetError);
+    // refused when the worktree is made: its digest is taken then
+    await expect(cageHarness(repo, finished)).rejects.toBeInstanceOf(InvalidTargetError);
   });
 
   it("notices a changed info/attributes", async () => {
@@ -582,7 +609,7 @@ describe("the delegated-cli cage: the closed git scope", () => {
       ]);
       await harness.run();
       await harness.git.preparePatch(
-        harness.worktreePath,
+        { worktreePath: harness.worktreePath, gitDir: harness.gitDir },
         git(harness.worktreePath, "rev-parse", "HEAD").trim(),
       );
       expect(existsSync(marker)).toBe(false);

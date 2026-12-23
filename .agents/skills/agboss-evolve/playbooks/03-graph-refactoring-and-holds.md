@@ -73,11 +73,22 @@ When no live build can continue an execution (incompatible snapshot after a forc
 `frameworkHold` (`agboss holds`, `app.listHeld` / `app.liftHold` / `app.cancelHeld`) is **distinct**
 from operator pause (`app.pause` / `app.unpause`): `app.unpause` never clears a `frameworkHold`.
 
+### The hold policy acts first (`#1552`)
+
+Since 0.1.3 the framework acts on a held tree by its `holdPolicy` before an operator does: a compatible build of
+another id lifts `restored-value-invalid`, `no-compatible-build` and `model-snapshot-mismatch` trees on its own (under
+the tree's lease, `actor: "system:hold-policy"` in the status history); every reason is escalated once across the
+cluster (`initial`, then `escalated` after `escalateAfter`) to the `HoldEscalationNotice` channel or the
+`hold.escalation-due` log; an opt-in `ttl` cancels with the full undo and stays held on `[execution.hold-undo-blocked]`.
+Watch `agboss.cluster.executions.oldest_held.age` and `agboss.instance.holds.policy_actions`; what is still held after a
+deployment is what the policy could not prove — inspect it as below, by group.
+
 ### Step A — Inspect held executions (read-only)
 
 ```bash
 npx agboss holds list --all-tenants --json
-# Filter by build, reason, execution, thread, or tenant:
+# `groups`: one per (reason, heldByBuildId) with count, oldest age, recommendedAction and recommendedCommand
+# Filter by build, reason (all five), execution, thread, or tenant:
 npx agboss holds list --tenant acme --reason no-compatible-build --limit 50 --json
 ```
 

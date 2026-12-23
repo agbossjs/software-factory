@@ -3,3 +3,5 @@ coverage/
 .factory/
 .env
 dist/
+.packed
+.agboss-source/

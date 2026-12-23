@@ -42,6 +42,17 @@ Inspect the five buckets in `result`:
 
 Check `skippedCompacted` to ensure your mining cadence runs before payload compaction strips records.
 
+**Tool spins (#1525).** Whatever an agent declares, `mine-traces` reads every kept execution's tool
+calls at `$0` and reports spin patterns in `result.findings` (`spinDetected: true`): `{ code:
+"agent.tool-spin", agent, tool, pattern, count, executionId, workflow }`, `pattern` one of
+`identical-calls` (the same tool with the same arguments >= 3 times in a visit), `ping-pong` (the same,
+with other tools between) and `consecutive-errors` (>= 4 refused or failed calls of one tool in a
+row). Arguments are compared by digest — no argument text is printed, with or without
+`--show-text`. A spin is an engineering finding, not a judge question: declare
+`executionLimits.loopPolicy` on that `@Agent` (reference 03, "Spin protection") — `identicalCalls: {
+remindAt: 2, failAt: 3 }` for a repeated lookup, `consecutiveErrors: { remindAt: 3, failAt: 4 }` for
+a failing integration — and fix the tool's refusal guide or the prompt that made the model retry.
+
 ## 2. Budget-Capped Production Trace Scoring (`eval score-traces`)
 
 Score kept executions against suite-level `tools` invariants and code/model judges **without
@@ -65,7 +76,9 @@ npx agboss eval score-traces \
 ```
 
 - `--mark-anomalies` (live storage) tags failing executions with `score-traces.failed` so payload
-  compaction never strips them before triage.
+  compaction never strips them before triage, and an execution with a tool spin with
+  `agent.tool-spin` (#1525: the same `findings` / `spinDetected` as `mine-traces`, scored at `$0`).
+  A spinning agent is fixed with `executionLimits.loopPolicy`, never by loosening a check.
 - If a model `@Judge` fails Judge Gate, `eval score-traces` stops immediately with exit `8`
   (`[eval.judge-unreliable]` / `[eval.judge-inconclusive]`) before scoring any traces.
 

@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -19,6 +19,7 @@ import {
   workerRunArgs,
 } from "../../../../src/services/delegated-cli/sandbox/container-args.js";
 import {
+  caseSensitiveAt,
   OciContainerSandbox,
   versionAtLeast,
 } from "../../../../src/services/delegated-cli/sandbox/oci-container-sandbox.js";
@@ -125,7 +126,8 @@ const sandbox = (
     source,
     newId: () => "s1",
     newToken: () => TOKEN,
-    owner: "host:1",
+    owner: "host:1:start",
+    caseSensitive: () => Promise.resolve(true),
   });
 
 const claude = (wt: string) => ({
@@ -175,6 +177,8 @@ describe("the session container's command line", () => {
       "--mount=type=bind,src=/w/exec-1/.git,dst=/w/exec-1/.git,readonly",
       "--workdir=/w/exec-1/app",
       "--env=HOME=/tmp/home",
+      "--env=HTTPS_PROXY=",
+      "--env=NO_PROXY=*",
       "--env=ANTHROPIC_BASE_URL=http://172.30.0.2:3128",
       "--env=ANTHROPIC_API_KEY",
       "--env=DISABLE_TELEMETRY=1",
@@ -184,7 +188,7 @@ describe("the session container's command line", () => {
     expect(
       args.filter((arg) => arg.startsWith("--mount=") || arg.startsWith("--volume")),
     ).toHaveLength(2);
-    expect(args.some((arg) => /PROXY=|--privileged|--cap-add/u.test(arg))).toBe(false);
+    expect(args.some((arg) => /PROXY=http|--privileged|--cap-add/u.test(arg))).toBe(false);
     // the image (by id) and the CLI come after "--": nothing of the CLI's is read as a runtime option
     expect(args.slice(args.indexOf("--") + 1)).toEqual([CLI_ID, "claude", "-p"]);
   });
@@ -206,7 +210,9 @@ describe("the session container's command line", () => {
       names,
       owner: "host:1",
       image: PROXY_ID,
-      scriptPath: "/src/model-proxy.ts",
+      scriptPaths: ["/src/model-proxy.ts", "/src/model-request-policy.ts"],
+      flavor: "anthropic",
+      model: "claude-sonnet-4-5",
       upstream: "https://api.anthropic.com",
       routes: ["POST /v1/messages"],
       auth: "x-api-key",
@@ -219,7 +225,10 @@ describe("the session container's command line", () => {
         "--cap-drop=ALL",
         "--pull=never",
         "--user=65534:65534",
-        "--mount=type=bind,src=/src/model-proxy.ts,dst=/model-proxy.ts,readonly",
+        "--mount=type=bind,src=/src/model-proxy.ts,dst=/proxy/model-proxy.ts,readonly",
+        "--mount=type=bind,src=/src/model-request-policy.ts,dst=/proxy/model-request-policy.ts,readonly",
+        "--env=MODEL_PROXY_FLAVOR=anthropic",
+        "--env=MODEL_PROXY_MODEL=claude-sonnet-4-5",
         "--env=MODEL_PROXY_UPSTREAM=https://api.anthropic.com",
         "--env=MODEL_PROXY_ROUTES=POST /v1/messages",
         "--env=MODEL_PROXY_RUN_TOKEN",
@@ -324,6 +333,7 @@ describe("OciContainerSandbox fails closed", () => {
       clock: new RealClock(),
       source: { PATH: binWith("docker"), ANTHROPIC_API_KEY: "sk-real" },
       newId: () => "s1",
+      caseSensitive: () => Promise.resolve(true),
     });
     await expect(box.prepare(LAUNCH(join(wt, "app")), claude(wt))).rejects.toBeInstanceOf(
       FactorySandboxUnavailableError,
@@ -414,6 +424,22 @@ describe("OciContainerSandbox runs the session in the container", () => {
     ]);
   });
 
+  it("pins the proxy to the session's exact model, and not to an alias", async () => {
+    const fake = fakeRunner();
+    const wt = worktree();
+    const env = { PATH: binWith("docker"), ANTHROPIC_API_KEY: "k" };
+    await sandbox(fake, env).prepare(LAUNCH(join(wt, "app")), {
+      ...claude(wt),
+      model: "claude-sonnet-4-5",
+    });
+    expect(fake.started[0]?.args).toContain("--env=MODEL_PROXY_MODEL=claude-sonnet-4-5");
+    const alias = fakeRunner();
+    await sandbox(alias, env).prepare(LAUNCH(join(wt, "app")), { ...claude(wt), model: "sonnet" });
+    expect(alias.started[0]?.args.some((arg) => arg.startsWith("--env=MODEL_PROXY_MODEL"))).toBe(
+      false,
+    );
+  });
+
   it("runs the target's own code with no network and no credential", async () => {
     const fake = fakeRunner();
     const wt = worktree();
@@ -457,12 +483,27 @@ describe("OciContainerSandbox runs the session in the container", () => {
 });
 
 describe("leftovers of a factory that is gone", () => {
-  it("are removed before a run; this factory's own and other hosts' are left alone", async () => {
-    const me = `${hostname()}:${String(process.pid)}`;
-    const gone = `${hostname()}:999999`;
+  const MY_START = "Mon_Dec_23_16-00-00_2026";
+  /** `ps -o lstart= -p <pid>`: this process started at MY_START, pid 4242 at another time, others gone. */
+  const lstart = (args: readonly string[]): SandboxCommandResult | undefined => {
+    if (args[0] !== "-o" || args[1] !== "lstart=") return undefined;
+    const pid = Number(args[3]);
+    if (pid === process.pid) return ok("Mon Dec 23 16:00:00 2026\n");
+    if (pid === 4242) return ok("Tue Dec 24 09:00:00 2026\n");
+    return failed("");
+  };
+
+  it("are removed before a run: a gone pid, a pid another process now holds; this factory's own and other hosts' stay", async () => {
+    const me = `${hostname()}:${String(process.pid)}:${MY_START}`;
+    const gone = `${hostname()}:999999:${MY_START}`;
+    const reused = `${hostname()}:4242:${MY_START}`;
     const fake = fakeRunner((args) => {
+      const asked = lstart(args);
+      if (asked !== undefined) return asked;
       if (args[0] === "ps" && args.includes("--filter")) {
-        return ok(`sf-old-cli\t${gone}\nsf-mine-cli\t${me}\nsf-far-cli\tother-host:1\n`);
+        return ok(
+          `sf-old-cli\t${gone}\nsf-mine-cli\t${me}\nsf-reused-cli\t${reused}\nsf-far-cli\tother-host:1:x\n`,
+        );
       }
       if (args[0] === "network" && args[1] === "ls" && args.includes("--filter")) {
         return ok(`sf-old-net\t${gone}\n`);
@@ -473,19 +514,49 @@ describe("leftovers of a factory that is gone", () => {
     const removed = fake.calls
       .filter((call) => call.args[0] === "rm" || call.args[1] === "rm")
       .map((call) => call.args.join(" "));
-    expect(removed).toEqual(["rm --force sf-old-cli", "network rm sf-old-net"]);
+    expect(removed).toEqual([
+      "rm --force sf-old-cli",
+      "rm --force sf-reused-cli",
+      "network rm sf-old-net",
+    ]);
   });
 
   it("one that cannot be removed refuses the run", async () => {
     const fake = fakeRunner((args) => {
-      if (args[0] === "ps" && args.includes("--filter"))
-        return ok(`sf-old-cli\t${hostname()}:999999\n`);
+      const asked = lstart(args);
+      if (asked !== undefined) return asked;
+      if (args[0] === "ps" && args.includes("--filter")) {
+        return ok(`sf-old-cli\t${hostname()}:999999:${MY_START}\n`);
+      }
       if (args[0] === "rm") return failed("permission denied");
       return DEFAULT;
     });
     await expect(
       sandbox(fake, { PATH: binWith("docker") }).ensureAvailable(),
     ).rejects.toBeInstanceOf(ContainmentError);
+  });
+});
+
+describe("a worktree on a file system that folds case", () => {
+  it("is refused: .GIT would reach the read-only .git through the writable worktree", async () => {
+    const fake = fakeRunner();
+    const wt = worktree();
+    const box = new OciContainerSandbox(SETTINGS, {
+      run: fake.run,
+      start: fake.start,
+      clock: new RealClock(),
+      source: { PATH: binWith("docker"), ANTHROPIC_API_KEY: "k" },
+      caseSensitive: () => Promise.resolve(false),
+    });
+    await expect(box.prepare(LAUNCH(join(wt, "app")), claude(wt))).rejects.toThrow(/letter case/u);
+    expect(fake.started).toEqual([]);
+  });
+
+  it("is found by a probe on disk", async () => {
+    const dir = scratchDir("sf-case-");
+    const sensitive = await caseSensitiveAt(dir);
+    writeFileSync(join(dir, "A"), "");
+    expect(sensitive).toBe(!existsSync(join(dir, "a")));
   });
 });
 

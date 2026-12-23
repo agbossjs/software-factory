@@ -1,8 +1,9 @@
 /**
  * A classic-BPF seccomp program for `bwrap --seccomp`: no io_uring (it could do what the filter
  * forbids without the syscalls it checks), no kernel keyring (`keyctl`, `add_key`,
- * `request_key`: Kerberos caches and other secrets live there), everything else allowed. Every
- * run has its own network namespace, so the host's abstract Unix sockets are out of reach. A
+ * `request_key`: Kerberos caches and other secrets live there), and — for a run of the target's
+ * code — no Unix socket; everything else allowed. Every run has its own network namespace, so the
+ * host's abstract Unix sockets are out of reach anyway. A
  * syscall of another architecture (or the x32 ABI) kills the process: the filter cannot vouch for
  * it.
  */
@@ -26,13 +27,16 @@ const EACCES = 13;
 const EPERM = 1;
 const X32_SYSCALL_BIT = 0x40000000;
 
-/** `struct seccomp_data`: nr at 0, arch at 4. */
+/** `struct seccomp_data`: nr at 0, arch at 4, args from 16 (the low half of arg0, little-endian). */
 const NR = 0;
 const ARCH = 4;
+const ARG0_LOW = 16;
+const AF_UNIX = 1;
 
 interface ArchSyscalls {
   readonly audit: number;
   readonly ioUringSetup: number;
+  readonly socket: number;
   /** add_key, request_key, keyctl */
   readonly keyring: readonly [number, number, number];
   readonly x32: boolean;
@@ -40,8 +44,14 @@ interface ArchSyscalls {
 
 /** The architectures the filter knows: the audit arch and the syscall numbers it refuses. */
 const ARCHES: Readonly<Partial<Record<NodeJS.Architecture, ArchSyscalls>>> = {
-  x64: { audit: 0xc000003e, ioUringSetup: 425, keyring: [248, 249, 250], x32: true },
-  arm64: { audit: 0xc00000b7, ioUringSetup: 425, keyring: [217, 218, 219], x32: false },
+  x64: { audit: 0xc000003e, ioUringSetup: 425, socket: 41, keyring: [248, 249, 250], x32: true },
+  arm64: {
+    audit: 0xc00000b7,
+    ioUringSetup: 425,
+    socket: 198,
+    keyring: [217, 218, 219],
+    x32: false,
+  },
 };
 
 /** Whether this machine's architecture has a filter. */
@@ -49,7 +59,10 @@ export const seccompSupported = (arch: NodeJS.Architecture = process.arch): bool
   ARCHES[arch] !== undefined;
 
 /** The program's bytes (little-endian `struct sock_filter` array) for `arch`. */
-export function sandboxSeccompFilter(arch: NodeJS.Architecture = process.arch): Buffer {
+export function sandboxSeccompFilter(
+  arch: NodeJS.Architecture = process.arch,
+  options: { readonly denyUnixSockets: boolean } = { denyUnixSockets: true },
+): Buffer {
   const known = ARCHES[arch];
   if (known === undefined) throw new Error(`no seccomp filter for the architecture ${arch}`);
   const all: Instruction[] = [
@@ -60,7 +73,23 @@ export function sandboxSeccompFilter(arch: NodeJS.Architecture = process.arch): 
     { op: "jeq", k: known.ioUringSetup, yes: "deny", no: "add_key", label: "uring" },
     { op: "jeq", k: known.keyring[0], yes: "keyring", no: "request_key", label: "add_key" },
     { op: "jeq", k: known.keyring[1], yes: "keyring", no: "keyctl", label: "request_key" },
-    { op: "jeq", k: known.keyring[2], yes: "keyring", no: "allow", label: "keyctl" },
+    {
+      op: "jeq",
+      k: known.keyring[2],
+      yes: "keyring",
+      no: options.denyUnixSockets ? "socket" : "allow",
+      label: "keyctl",
+    },
+    // a run of the target's code reaches no Unix socket at all (a path socket outside the hidden
+    // dirs — a database, the nix daemon, lxd — would be one); a vendor session needs one, to its
+    // model proxy, and its root is an allowlist instead
+    ...(options.denyUnixSockets
+      ? [
+          { op: "jeq" as const, k: known.socket, yes: "family", no: "allow", label: "socket" },
+          { op: "ld" as const, offset: ARG0_LOW, label: "family" },
+          { op: "jeq" as const, k: AF_UNIX, yes: "deny", no: "allow" },
+        ]
+      : []),
     { op: "ret", k: SECCOMP_RET_ERRNO | EACCES, label: "deny" },
     { op: "ret", k: SECCOMP_RET_ERRNO | EPERM, label: "keyring" },
     { op: "ret", k: SECCOMP_RET_ALLOW, label: "allow" },

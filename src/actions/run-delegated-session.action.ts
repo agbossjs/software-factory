@@ -45,6 +45,7 @@ export class RunDelegatedSessionAction implements ActionHandler<RunDelegatedSess
       isolation: assignment.isolation,
       task: input.task.task,
       worktreePath: input.worktree.worktreePath,
+      gitDir: input.worktree.gitDir,
       policy: {
         subPath: normalizeSubPath(input.task.target.subPath),
         allowedPaths: this.context.allowedPaths,

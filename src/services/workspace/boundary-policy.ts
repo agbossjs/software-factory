@@ -24,17 +24,47 @@ const PROTECTED_DIRECTORIES: readonly string[] = [
   ".git",
   ".github",
   ...new Set(Object.values(AGENT_CONFIG).flatMap((config) => config.directories)),
-  // the developer's tools: editor tasks and launch configs
+  // the developer's tools: editor tasks and launch configs, dev containers (initializeCommand runs
+  // on the host), git hook managers
   ".vscode",
+  ".idea",
+  ".devcontainer",
+  ".husky",
+  ".lefthook",
+  ".yarn",
+  ".mise",
+  ".config/mise",
 ];
 
-/** Files never written, at any depth. */
+/**
+ * Files never written, at any depth. A list of what is known to run: it lowers the risk, it is
+ * not complete — the host never runs a tool from the worktree's config without the integrity gate.
+ */
 const PROTECTED_FILES: readonly string[] = [
   "gates.yaml",
   "signers.jsonl",
   ...Object.values(AGENT_CONFIG).flatMap((config) => config.files),
+  // what a shell, a package manager or a hook manager runs on the developer's machine
   ".envrc",
   ".npmrc",
+  ".yarnrc.yml",
+  ".pnpmfile.cjs",
+  ".pre-commit-config.yaml",
+  ".devcontainer.json",
+  ".yarnrc",
+  ".pnpmfile.mjs",
+  // the whole file: its settings run code (pnpm hooks, patches, catalogs of git deps)
+  "pnpm-workspace.yaml",
+  "mise.toml",
+  ".mise.toml",
+  "mise.*.toml",
+  ".mise.*.toml",
+  ".config/mise.toml",
+  "mise/config.toml",
+  "lefthook.*",
+  ".lefthook.*",
+  "lefthook-local.*",
+  ".lefthook-local.*",
 ];
 
 /**

@@ -441,6 +441,7 @@ export class DeskWorkflowFinish {}
 
 ```ts file=src/desk/workflows/desk/desk.workflow.ts
 import { Workflow, onStart, toAgent, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { WorkflowStartTextDto } from "@agboss/core/dto";
 import { SupportAgent } from "../../agents/support/support.agent.js";
 import { DeskAnswerDto } from "../../dto/desk-answer.dto.js";
@@ -451,7 +452,7 @@ import { DeskWorkflowStart } from "./desk.workflow-start.js";
 @Workflow({
   name: "desk-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(DeskWorkflowStart)
       .toAgent(SupportAgent)
@@ -824,12 +825,76 @@ export class AuditToolInterceptor {
   intercepts), `describe --json` each agent's `toolInterceptors` by tool; `configHash` covers them.
   Tests: `testUnit` (reference 10).
 
+## Spin protection: `loopPolicy` (#1525)
+
+An agent's loop never stops a model for repeating itself unless the agent says so — there is no
+default. Declare it where a spin costs money or latency (a search tool called with the same query,
+a tool that keeps failing), on the agent or as `defaults.tools.loopPolicy` of its workflow or
+application (an agent's own replaces it whole):
+
+<!-- snippet-context
+import { Agent, Tool, inline } from "@agboss/core";
+import { Text } from "@agboss/core/dto";
+class TopicQueryDto {
+  @Text({ prompt: "what to look for" })
+  query!: string;
+}
+@Tool({ name: "search-tool", description: "Searches", effect: "read-only", input: TopicQueryDto, output: TopicQueryDto })
+class SearchTool {
+  execute(input: TopicQueryDto): TopicQueryDto {
+    return input;
+  }
+}
+@Tool({ name: "fetch-tool", description: "Fetches", effect: "read-only", input: TopicQueryDto, output: TopicQueryDto })
+class FetchTool {
+  execute(input: TopicQueryDto): TopicQueryDto {
+    return input;
+  }
+}
+-->
+
+```ts file=src/research/agents/research/research.agent.ts
+@Agent({
+  name: "research-agent",
+  description: "Researches a topic with the search tool",
+  prompt: inline("Research the topic with search-tool."),
+  tools: [SearchTool, FetchTool],
+  executionLimits: {
+    maxToolCalls: 20,
+    loopPolicy: {
+      identicalCalls: { remindAt: 2, failAt: 3 }, // A(x) → B(y) → A(x): the second A is not run
+      consecutiveErrors: { remindAt: 3, failAt: 4 }, // one tool refused or failing call after call
+      windowSize: 10, // the latest calls identicalCalls looks at; default maxToolCalls
+      ignoreTools: [FetchTool], // never counted (a poll that legitimately repeats)
+    },
+  },
+})
+export class ResearchAgent {}
+```
+
+- `identicalCalls` compares the tool and its arguments after the `before` hooks (key order ignored,
+  a digest only); at `remindAt` the call is not run — the model reads a trusted `<system-reminder>`
+  and the call's record is `ToolCallStatus.Replied`; at `failAt` the run fails with
+  `LimitError.ToolSpin` (`reason: ToolSpinReason.IdenticalCall`) before any `@ToolApproval` is asked.
+- `consecutiveErrors` counts a tool's refused, failed and invalid calls in a row (an ok call of it
+  resets); the tool runs, its own guide is kept and the spin reminder follows it from `remindAt`; at
+  `failAt` → `LimitError.ToolSpin` (`reason: ToolSpinReason.ConsecutiveErrors`).
+- `LimitError.ToolSpin` carries `agent`, `tool`, `count`, `limit` and the loop's spend (`usage`);
+  take it with `.onError(LimitError.ToolSpin, toFinish(…))` (a side path of a limit uses no model).
+- Thresholds are whole numbers from 2, `remindAt` below `failAt`, `failAt` at most `maxToolCalls`
+  (`[limits.loop-policy-invalid]`); `agboss describe` prints `loopPolicy: …`; it is in `configHash`, and
+  adding or tightening it on an agent where executions rest is `[resume.tightened-limit]`.
+- When to set it: `agboss eval mine-traces`, `eval score-traces` and `eval run` flag
+  `agent.tool-spin` (>= 3 identical calls, a ping-pong, >= 4 errors in a row) on agents without one —
+  start from `identicalCalls: { remindAt: 2, failAt: 3 }` for a lookup tool, `consecutiveErrors: {
+remindAt: 3, failAt: 4 }` for a flaky integration, and keep `failAt` below `maxToolCalls`.
+
 ## Settings and their units
 
 - **Defaults cascade** `@Application({ defaults })` → `@Workflow({ defaults })` → the component's own
   field, field by field — the most specific set value wins: `defaults.models` (`temperature`,
   `maxTokens`, `reasoning`, `cache`), `defaults.router.model`, `defaults.guardrail.model`,
-  `defaults.tools` (`maxToolCalls`, `maxResultSize`). `npx agboss describe` prints where each value came from.
+  `defaults.tools` (`maxToolCalls`, `maxResultSize`, `loopPolicy`). `npx agboss describe` prints where each value came from.
 - **Reasoning** is `Reasoning.on({ budget: { tokens: 2000 } })`, `Reasoning.on({ effort: ReasoningEffort.High, budget: { tokens: 2000 } })`
   or `Reasoning.off()` — the budget is required, there is no `Reasoning.modelDecides()` (`@agboss/core/models`); there is no
   `thinking` option.
@@ -1060,6 +1125,7 @@ export class HoldSeatAction implements ActionHandler<HoldSeatAction> {
 
 ```ts file=src/booking/workflows/seat/seat.workflow.ts
 import { Workflow, onStart, toAction, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { HoldSeatAction } from "../../actions/hold-seat.action.js";
 import { IssueTicketAction } from "../../actions/issue-ticket.action.js";
 import { SeatHoldDto } from "../../dto/seat-hold.dto.js";
@@ -1072,7 +1138,7 @@ import { TicketIssuedWorkflowFinish } from "./ticket-issued.workflow-finish.js";
 @Workflow({
   name: "seat-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(SeatWorkflowStart)
       .toAction(HoldSeatAction)
