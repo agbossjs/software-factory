@@ -229,12 +229,16 @@ describe("the delegated-cli cage: what git does not show", () => {
   });
 
   it.each([
-    ["the worktree's .git file", () => ".git"],
-    ["a hook of the repository", (root: string) => join(root, ".git/hooks/post-checkout")],
-    ["the repository's config (fsmonitor, hooksPath)", (root: string) => join(root, ".git/config")],
+    ["the worktree's .git file", () => ".git", undefined],
+    ["a hook of the repository", (root: string) => join(root, ".git/hooks/post-checkout"), "hooks"],
+    [
+      "the repository's config (fsmonitor, hooksPath)",
+      (root: string) => join(root, ".git/config"),
+      "config",
+    ],
   ])(
     "fails closed when a session changes %s, and runs no git command in the worktree after it",
-    async (_name, target) => {
+    async (_name, target, mainPart) => {
       const repo = standaloneRepo();
       const harness = await cageHarness(repo, [
         { write: target(repo.root), content: "[core]\n\tfsmonitor = touch /tmp/pwned\n" },
@@ -246,6 +250,14 @@ describe("the delegated-cli cage: what git does not show", () => {
       expect((error as BoundaryViolationError).digest).toMatchObject({
         terminatedReason: "boundary-violation",
       });
+      // the worktree is discarded by file-system operations, not left for an undo that runs git
+      expect(existsSync(harness.worktreePath)).toBe(false);
+      // a change to the main repository is named, with what the developer must not do
+      if (mainPart !== undefined) {
+        const said = (error as BoundaryViolationError).paths.join(" ");
+        expect(said).toContain(mainPart);
+        expect(said).toContain("do not run git in");
+      }
     },
   );
 });

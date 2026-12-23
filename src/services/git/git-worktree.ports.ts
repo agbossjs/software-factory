@@ -60,6 +60,8 @@ export abstract class GitWorktreeWritePort {
   abstract removeWorktree(input: {
     readonly repoPath: string;
     readonly executionId: string;
+    /** The gitdir recorded when the worktree was made: only that admin entry is removed. */
+    readonly gitDir?: string;
   }): Promise<void>;
 
   /** The diff of everything changed since `head`, new files included (they are marked intent-to-add in this worktree's index). */

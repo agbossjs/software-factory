@@ -1,8 +1,18 @@
-import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { IsolationMode } from "../../../src/config/factory-config.js";
 import {
+  BoundaryViolationError,
   FactorySandboxUnavailableError,
   InvalidTargetError,
 } from "../../../src/errors/factory-errors.js";
@@ -10,6 +20,7 @@ import { runProjectCode } from "../../../src/services/delegated-cli/sandbox/run-
 import { checkedWorktree } from "../../../src/services/delegated-cli/sandbox/worktree-root.js";
 import { WorkspaceBoundaryGuard } from "../../../src/services/delegated-cli/workspace-boundary-guard.js";
 import { GitWorktreeService } from "../../../src/services/git/git-worktree.service.js";
+import { removeNestedGitEntries } from "../../../src/services/git/nested-git.js";
 import { git, scratchDir, standaloneRepo } from "../../support/git-fixture.js";
 import { RealClock, testSettings } from "../../support/settings.js";
 
@@ -270,5 +281,134 @@ describe("what a sandbox mounts", () => {
     await expect(checkedWorktree(IsolationMode.Container, scratchDir("sf-none-"))).rejects.toThrow(
       /no \.git/u,
     );
+  });
+});
+
+describe("a worktree that changed outside a session, or cannot be read", () => {
+  it("a snapshot refuses metadata that differs from what was recorded when the worktree was made", async () => {
+    const { guard, path, ref, handle } = await worktree();
+    writeFileSync(join(path, ".git"), "gitdir: /elsewhere\n");
+    await expect(guard.snapshot(ref, handle.metadataDigest)).rejects.toBeInstanceOf(
+      BoundaryViolationError,
+    );
+    // discarded by file-system operations: no git ran in it
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(handle.gitDir)).toBe(false);
+  });
+
+  it("the undo removes a worktree whose .git pointer was rewritten, and its branch", async () => {
+    const repo = standaloneRepo();
+    const service = new GitWorktreeService(testSettings({ worktreeRoot: repo.worktreeRoot }));
+    const handle = await service.addWorktree({
+      repoPath: repo.root,
+      baseBranch: "main",
+      executionId: "exec-undo",
+    });
+    writeFileSync(join(handle.worktreePath, ".git"), "gitdir: /elsewhere\n");
+    await service.removeWorktree({ repoPath: repo.root, executionId: "exec-undo" });
+    expect(existsSync(handle.worktreePath)).toBe(false);
+    expect(existsSync(handle.gitDir)).toBe(false);
+    expect(git(repo.root, "branch", "--list", handle.branch).trim()).toBe("");
+  });
+
+  it("a directory the session made unreadable is a violation, and the discard still removes it", async () => {
+    const { guard, path, ref, service } = await worktree();
+    const snapshot = await guard.snapshot(ref);
+    mkdirSync(join(path, "locked/inner"), { recursive: true });
+    chmodSync(join(path, "locked"), 0o000);
+    try {
+      const inspection = await guard.inspect(snapshot);
+      expect(inspection.tampered).toBe(true);
+      expect(inspection.violations.join(" ")).toContain("locked");
+      await service.discardTampered(ref);
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      if (existsSync(join(path, "locked"))) chmodSync(join(path, "locked"), 0o700);
+    }
+  });
+
+  it("a worktree that is gone is a typed refusal, not a crash", async () => {
+    const { path, ref, service } = await worktree();
+    rmSync(path, { recursive: true, force: true });
+    await expect(service.nestedGitEntries(ref)).rejects.toBeInstanceOf(InvalidTargetError);
+  });
+});
+
+describe("removing nested .git entries while someone swaps a directory", () => {
+  it("a parent swapped for a link mid-walk: nothing outside the worktree is moved", async () => {
+    const { path } = await worktree();
+    mkdirSync(join(path, "pkg/sub/.git"), { recursive: true });
+    const victim = scratchDir("sf-victim-");
+    mkdirSync(join(victim, "sub/.git"), { recursive: true });
+    writeFileSync(join(victim, "sub/.git/HEAD"), "ref: refs/heads/main\n");
+    let swapped = false;
+    await removeNestedGitEntries(path, {
+      beforeDescent: (dir) => {
+        if (!swapped && dir.endsWith("/pkg")) {
+          swapped = true;
+          rmSync(dir, { recursive: true, force: true });
+          symlinkSync(victim, dir);
+        }
+      },
+    }).catch(() => undefined);
+    expect(swapped).toBe(true);
+    expect(existsSync(join(victim, "sub/.git/HEAD"))).toBe(true);
+  });
+
+  it("an entry that is not the one looked at: the quarantine stays, named in the error, nothing deleted", async () => {
+    const { path } = await worktree();
+    mkdirSync(join(path, "pkg/.git"), { recursive: true });
+    writeFileSync(join(path, "pkg/.git/HEAD"), "ref: refs/heads/main\n");
+    const error = (await removeNestedGitEntries(path, {
+      beforeRemove: (entry) => {
+        // swapped for another directory between the look and the removal
+        rmSync(entry, { recursive: true, force: true });
+        mkdirSync(entry);
+        writeFileSync(join(entry, "keep.txt"), "someone else's");
+      },
+    }).catch((caught: unknown) => caught)) as Error;
+    expect(error).toBeInstanceOf(Error);
+    const quarantine = /(\S*\.sf-removing-[^\s/]+)/u.exec(error.message)?.[1] ?? "";
+    expect(quarantine).not.toBe("");
+    expect(existsSync(quarantine)).toBe(true);
+    const kept = readdirSync(quarantine, { recursive: true }).map(String);
+    expect(kept.some((name) => name.endsWith("keep.txt"))).toBe(true);
+  });
+
+  it("an ancestor swapped for a link as the walk enters its child: nothing outside is removed", async () => {
+    const { path } = await worktree();
+    mkdirSync(join(path, "pkg/sub/.git"), { recursive: true });
+    const victim = scratchDir("sf-victim-");
+    mkdirSync(join(victim, "sub/.git"), { recursive: true });
+    writeFileSync(join(victim, "sub/.git/HEAD"), "ref: refs/heads/main\n");
+    let swapped = false;
+    await removeNestedGitEntries(path, {
+      beforeDescent: (dir) => {
+        if (!swapped && dir.endsWith("/pkg/sub")) {
+          swapped = true;
+          const parent = dir.slice(0, -"/sub".length);
+          rmSync(parent, { recursive: true, force: true });
+          symlinkSync(victim, parent);
+        }
+      },
+    }).catch(() => undefined);
+    expect(swapped).toBe(true);
+    expect(existsSync(join(victim, "sub/.git/HEAD"))).toBe(true);
+  });
+
+  it.each([
+    ["555", 0o555],
+    ["000", 0o000],
+  ])("a nested .git locked at mode %s is removed", async (_name, mode) => {
+    const { path } = await worktree();
+    mkdirSync(join(path, "pkg/.git/objects"), { recursive: true });
+    chmodSync(join(path, "pkg/.git"), mode);
+    try {
+      await removeNestedGitEntries(path);
+    } finally {
+      if (existsSync(join(path, "pkg/.git"))) chmodSync(join(path, "pkg/.git"), 0o700);
+    }
+    expect(existsSync(join(path, "pkg/.git"))).toBe(false);
+    expect(existsSync(join(path, "pkg"))).toBe(true);
   });
 });

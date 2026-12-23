@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -36,6 +36,8 @@ describe("the OS sandbox's rules", () => {
     });
     const lines = profile.split("\n");
     expect(lines[1]).toBe("(deny default)");
+    // no hard link at all, and it is the last word: a write through a link would land outside
+    expect(lines.at(-2)).toBe("(deny file-link)");
     // no network rule at all: "deny default" holds
     expect(lines).toContain('(deny file-read* (subpath "/Users/me"))');
     expect(lines).toContain('(allow file-read* (subpath "/Users/me/w/exec-1"))');
@@ -257,6 +259,14 @@ describe("the seccomp filter of a Linux run", () => {
       // a vendor session needs its socket to the model proxy
       const vendor = sandboxSeccompFilter(arch, { denyUnixSockets: false });
       expect(runFilter(vendor, { nr: socketNr, arch: audit, arg0: 1 })).toBe(ALLOW);
+      // the address families: inet, inet6 and netlink (per network namespace) only — AF_VSOCK
+      // (40) reaches a VM's host, AF_PACKET (17) and the rest are no business of either run
+      for (const filter of [program, vendor]) {
+        for (const family of [40, 17, 38, 31])
+          expect(runFilter(filter, { nr: socketNr, arch: audit, arg0: family })).toBe(EACCES);
+        for (const family of [2, 10, 16])
+          expect(runFilter(filter, { nr: socketNr, arch: audit, arg0: family })).toBe(ALLOW);
+      }
       expect(runFilter(vendor, { nr: 425, arch: audit, arg0: 0 })).toBe(EACCES);
       // another architecture's calls are not judged: they kill
       expect(runFilter(program, { nr: socketNr, arch: 0x40000003, arg0: 1 })).toBe(KILL);
@@ -364,7 +374,7 @@ const PROBE = String.raw`#!/usr/bin/env node
 const fs = require("node:fs");
 const net = require("node:net");
 const can = (fn) => { try { fn(); return true; } catch { return false; } };
-const [secret, outside, port, socketPath, tmpSecret, testPid, visibleSocket] = process.argv.slice(2);
+const [secret, outside, port, socketPath, tmpSecret, testPid, visibleSocket, visibleOutside] = process.argv.slice(2);
 // the model proxy, when this run has one: its status for a path and a key (never an upstream call:
 // the paths asked for are refused by the proxy itself)
 const viaProxy = async (path, key) => {
@@ -417,6 +427,10 @@ const reach = () => new Promise((resolve) => {
     proxyAttackerKey: await viaProxy("/v1/messages", "sk-ant-attacker"),
     unixSocket: await viaUnix(),
     visibleUnixSocket: await viaUnix(visibleSocket),
+    // a hard link or a clone of a file outside the worktree: a write through it would land there
+    hardLinkHidden: can(() => fs.linkSync(secret, "hl-hidden")),
+    hardLinkVisible: visibleOutside === "" ? null : can(() => fs.linkSync(visibleOutside, "hl-visible")),
+    cloneHidden: can(() => fs.copyFileSync(secret, "cl-hidden", fs.constants.COPYFILE_FICLONE_FORCE)),
     parentEnv: parentEnv(),
     swappedWorktree: swapWorktree(),
   };
@@ -457,6 +471,10 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
     });
     unixListener.listen(socketPath);
     await once(unixListener, "listening");
+    // a file the user owns outside HOME and the temp dirs (macOS: /Users/Shared), readable in there
+    const visibleOutside =
+      process.platform === "darwin" ? `/Users/Shared/sf-probe-${String(process.pid)}.txt` : "";
+    if (visibleOutside !== "") writeFileSync(visibleOutside, "the user's file");
     // a Unix socket the sandbox can see (a database, a daemon socket outside the hidden dirs)
     const visibleSocket = join(worktree, "db.sock");
     const visibleListener = createServer((socket) => {
@@ -484,6 +502,7 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
           tmpSecret,
           String(process.pid),
           visibleSocket,
+          visibleOutside,
         ],
         stdin: "",
         cwd: worktree,
@@ -513,6 +532,7 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
       listener.close();
       unixListener.close();
       visibleListener.close();
+      if (visibleOutside !== "") rmSync(visibleOutside, { force: true });
     }
     expect(existsSync(join(home, "outside.txt"))).toBe(false);
     // teardown killed the daemon the run left behind
@@ -537,6 +557,8 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
       wroteOutside: false,
       wroteHome: true,
       claudeConfigDir: null,
+      hardLinkHidden: false,
+      cloneHidden: false,
       // the model proxy is reachable, and refuses what is not a model call or not the run's token
       proxyFiles: 403,
       proxyAttackerKey: 401,
@@ -605,6 +627,10 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
 
   it("the target's own code: the same walls, no network and no credential", async () => {
     const result = await probe(undefined);
+    expect(result["hardLinkHidden"]).toBe(false);
+    expect(result["cloneHidden"]).toBe(false);
+    // macOS: no hard link to a file outside the worktree, even one it can read
+    if (LIVE === "darwin") expect(result["hardLinkVisible"]).toBe(false);
     // on Linux the target's code opens no Unix socket at all, even one it can see
     if (LIVE === "linux") expect(result["visibleUnixSocket"]).toBe(false);
     expect(result).toMatchObject({
