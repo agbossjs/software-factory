@@ -1,4 +1,4 @@
-import { readdir, readFile, realpath, rm } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { AllowAmbientEffects, Injectable, type InferEnv } from "@agboss/core";
 import { factoryEnv } from "../../environments/factory.env.js";
@@ -17,6 +17,7 @@ import {
   signatureOf,
   type RepositoryDirs,
 } from "./git-integrity.js";
+import { hookSourceDirs } from "../workspace/hook-source-dirs.js";
 import { runGit, SAFE_DIFF_FLAGS } from "./run-git.js";
 import { branchOf, worktreePathOf } from "./worktree-path.js";
 
@@ -234,6 +235,42 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
     // "160000 <oid> <stage>\t<path>"
     const out = await inWorktree(worktree, ["ls-files", "--stage", "-z"]);
     return gitlinksOf(out, /^160000 ([0-9a-f]+) \d+\t(.+)$/su);
+  }
+
+  async linksAmong(
+    worktree: WorktreeRef,
+    paths: readonly string[],
+    refs: readonly string[],
+  ): Promise<readonly string[]> {
+    const wanted = new Set(paths);
+    const found = new Set<string>();
+    const listings = [
+      // "120000 <oid> <stage>\t<path>" and "120000 blob <oid>\t<path>"
+      gitlinksOf(
+        await inWorktree(worktree, ["ls-files", "--stage", "-z"]),
+        /^120000 ([0-9a-f]+) \d+\t(.+)$/su,
+      ),
+      ...(await Promise.all(
+        refs.map(async (ref) =>
+          gitlinksOf(
+            await inWorktree(worktree, ["ls-tree", "-r", "-z", "--full-tree", ref]),
+            /^120000 blob ([0-9a-f]+)\t(.+)$/su,
+          ),
+        ),
+      )),
+    ];
+    for (const listing of listings) {
+      for (const path of Object.keys(listing)) if (wanted.has(path)) found.add(path);
+    }
+    for (const path of wanted) {
+      const stat = await lstat(join(worktree.worktreePath, path)).catch(() => undefined);
+      if (stat?.isSymbolicLink() === true) found.add(path);
+    }
+    return [...found].sort();
+  }
+
+  hookSourceDirs(worktree: WorktreeRef): Promise<readonly string[]> {
+    return hookSourceDirs(worktree.worktreePath);
   }
 
   async treeGitlinks(

@@ -40,6 +40,17 @@ export abstract class GitWorktreeReadPort {
     worktree: WorktreeRef,
     ref: string,
   ): Promise<Readonly<Record<string, string>>>;
+  /**
+   * The ones of `paths` that are a symbolic link: in the worktree, in the index, or in the tree
+   * of any of `refs`.
+   */
+  abstract linksAmong(
+    worktree: WorktreeRef,
+    paths: readonly string[],
+    refs: readonly string[],
+  ): Promise<readonly string[]>;
+  /** The hook directories the repository's tool config names (lefthook's `source_dir`). */
+  abstract hookSourceDirs(worktree: WorktreeRef): Promise<readonly string[]>;
   /** Every entry named `.git` below the worktree's root: git shows none of them. */
   abstract nestedGitEntries(worktree: WorktreeRef): Promise<readonly NestedGitEntry[]>;
 }

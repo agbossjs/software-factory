@@ -31,6 +31,7 @@ const PROTECTED_DIRECTORIES: readonly string[] = [
   ".devcontainer",
   ".husky",
   ".lefthook",
+  ".lefthook-local",
   ".yarn",
   ".mise",
   ".config/mise",
@@ -61,6 +62,7 @@ const PROTECTED_FILES: readonly string[] = [
   ".mise.*.toml",
   ".config/mise.toml",
   "mise/config.toml",
+  "mise/config.*.toml",
   "lefthook.*",
   ".lefthook.*",
   "lefthook-local.*",
@@ -104,6 +106,7 @@ export function effectiveAllowedGlobs(policy: BoundaryPolicy): readonly string[]
 export function violationOf(
   path: string,
   policy: BoundaryPolicy,
+  protectedDirs: readonly string[] = [],
 ): "protected" | "outside" | undefined {
   // protected names match without case: a case-insensitive file system makes `Gates.YAML` the same file
   const workflowOpened =
@@ -111,10 +114,24 @@ export function violationOf(
     policy.subPath === "." &&
     matchesAny(path, [CI_WORKFLOW_GLOB], true);
   if (!workflowOpened && matchesAny(path, PROTECTED_GLOBS, true)) return "protected";
+  // directories the repository's own tool config names (lefthook's source_dir)
+  if (
+    matchesAny(
+      path,
+      protectedDirs.flatMap((dir) => [dir, `${dir}/**`]),
+      true,
+    )
+  ) {
+    return "protected";
+  }
   return matchesAny(path, effectiveAllowedGlobs(policy)) ? undefined : "outside";
 }
 
 /** Every path that may not have changed. */
-export function violations(paths: readonly string[], policy: BoundaryPolicy): readonly string[] {
-  return paths.filter((path) => violationOf(path, policy) !== undefined);
+export function violations(
+  paths: readonly string[],
+  policy: BoundaryPolicy,
+  protectedDirs: readonly string[] = [],
+): readonly string[] {
+  return paths.filter((path) => violationOf(path, policy, protectedDirs) !== undefined);
 }

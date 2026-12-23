@@ -17,6 +17,8 @@ export interface WorkspaceSnapshot {
   /** The submodule entries of the index, and of HEAD's tree: path → object id. */
   readonly gitlinks: Readonly<Record<string, string>>;
   readonly headGitlinks: Readonly<Record<string, string>>;
+  /** The hook directories the repository's tool config named before the session. */
+  readonly hookDirs: readonly string[];
 }
 
 export interface BoundaryInspection {
@@ -60,6 +62,7 @@ export class WorkspaceBoundaryGuard {
       ignored: await this.reads.ignoredSignature(worktree),
       gitlinks: await this.reads.gitlinks(worktree),
       headGitlinks: await this.reads.treeGitlinks(worktree, "HEAD"),
+      hookDirs: await this.reads.hookSourceDirs(worktree),
     };
   }
 
@@ -115,10 +118,17 @@ export class WorkspaceBoundaryGuard {
         ),
       ]),
     ].sort();
+    // a link is never the session's to make or change, whatever its name or target: a link named
+    // like anything ordinary can lead into a protected place, and no list of names closes that
+    const links = await this.reads.linksAmong(snapshot.worktree, changed, [snapshot.head, "HEAD"]);
+    const named = violations(changed, this.policy, snapshot.hookDirs);
     return {
       changed: [...new Set([...changed, ...gitlinks])].sort(),
       violations: [
-        ...violations(changed, this.policy),
+        ...named,
+        ...links
+          .filter((path) => !named.includes(path))
+          .map((path) => `${path} (a symbolic link made or changed)`),
         ...gitlinks.map((path) => `${path} (a submodule entry added, repointed or removed)`),
       ],
       tampered: false,
