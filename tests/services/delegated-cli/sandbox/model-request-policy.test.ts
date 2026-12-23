@@ -106,6 +106,13 @@ describe("what an Anthropic model call may ask", () => {
     );
   });
 
+  it("refuses a body of more JSON values than the protocol needs, before it is parsed", () => {
+    const many = `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[${"{},".repeat(1_100_000)}{}]}]}`;
+    expect(requestProblem("anthropic", "/v1/messages", Buffer.from(many))).toContain(
+      "more than 1000000 JSON values",
+    );
+  });
+
   it("refuses a body nested deeper than the protocol needs, without recursing into it", () => {
     const depth = 20_000;
     const text = `{"model":"claude-sonnet-4-5","messages":${"[".repeat(depth)}${"]".repeat(depth)}}`;

@@ -75,8 +75,29 @@ describe("collect-result's last boundary check", () => {
     const error = await collect((path) => {
       linkSync(outside, join(path, "innocent.txt"));
     });
-    expect(error).toBeInstanceOf(BoundaryViolationError);
-    expect((error as BoundaryViolationError).paths.join(" ")).toContain("innocent.txt");
+    // macOS only: elsewhere a hard link cannot leave the sandbox's mount (EXDEV), and build tools
+    // (cargo, pnpm) make them inside the worktree all the time
+    if (process.platform === "darwin") {
+      expect(error).toBeInstanceOf(BoundaryViolationError);
+      expect((error as BoundaryViolationError).paths.join(" ")).toContain("innocent.txt");
+    } else {
+      expect(error).toBeInstanceOf(ReachedCheck);
+    }
+  });
+
+  it("tells hard links apart on macOS only", async () => {
+    const repo = standaloneRepo();
+    const service = new GitWorktreeService(testSettings({ worktreeRoot: repo.worktreeRoot }));
+    const handle = await service.addWorktree({
+      repoPath: repo.root,
+      baseBranch: "main",
+      executionId: "exec-hard",
+    });
+    writeFileSync(join(handle.worktreePath, "a.txt"), "a");
+    linkSync(join(handle.worktreePath, "a.txt"), join(handle.worktreePath, "b.txt"));
+    const paths = ["a.txt", "b.txt"];
+    expect(await service.linksAmong(handle, paths, [], { hardLinks: true })).toEqual(paths);
+    expect(await service.linksAmong(handle, paths, [], { hardLinks: false })).toEqual([]);
   });
 
   it("lets ordinary changes through to the check", async () => {

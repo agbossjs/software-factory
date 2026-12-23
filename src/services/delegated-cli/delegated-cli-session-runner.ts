@@ -37,6 +37,7 @@ import { UNISOLATED_HOST_MODE } from "./sandbox/host-post-check-sandbox.js";
 import { sandboxFor } from "./sandbox/sandbox-for.js";
 import { runSession, type SessionOutcome } from "./spawn-session.js";
 import { parserFor } from "./stream-parsers/index.js";
+import { withLiveMarker } from "../git/remove-tree.js";
 import {
   insideOf,
   WorkspaceBoundaryGuard,
@@ -152,7 +153,12 @@ export class DelegatedCliSessionRunner {
         time: this.clock.now(),
       });
     }
-    const guard = new WorkspaceBoundaryGuard(this.gitReads, this.gitWrites, request.policy);
+    const guard = new WorkspaceBoundaryGuard(
+      this.gitReads,
+      this.gitWrites,
+      request.policy,
+      process.platform === "darwin" && sandbox.mode === IsolationMode.OsSandbox,
+    );
     const snapshot = await guard.snapshot(
       { worktreePath: request.worktreePath, gitDir: request.gitDir },
       request.metadataDigest,
@@ -172,25 +178,30 @@ export class DelegatedCliSessionRunner {
       },
       process.env,
     );
-    const sandboxed = await sandbox.prepare(launch, {
-      worktreePath: request.worktreePath,
-      vendor: request.cli,
-      imageCommand: [request.cli],
-      ...(request.model === undefined ? {} : { model: request.model }),
+    // marked live until the sandbox proved the run over (teardown confirmed, nothing left holding
+    // the worktree): until then no removal touches the tree
+    const outcome = await withLiveMarker(request.worktreePath, async () => {
+      const sandboxed = await sandbox.prepare(launch, {
+        worktreePath: request.worktreePath,
+        vendor: request.cli,
+        imageCommand: [request.cli],
+        ...(request.model === undefined ? {} : { model: request.model }),
+      });
+      let ran: SessionOutcome;
+      try {
+        ran = await runSession(
+          sandboxed.launch,
+          parserFor(request.cli),
+          request.limits,
+          this.clock,
+          request.signal,
+        );
+      } finally {
+        await sandboxed.teardown();
+      }
+      await this.#contain(request.worktreePath);
+      return ran;
     });
-    let outcome: SessionOutcome;
-    try {
-      outcome = await runSession(
-        sandboxed.launch,
-        parserFor(request.cli),
-        request.limits,
-        this.clock,
-        request.signal,
-      );
-    } finally {
-      await sandboxed.teardown();
-    }
-    await this.#contain(request.worktreePath);
     const inspection = await guard.inspect(snapshot);
     const outside = writesOutside(request.worktreePath, outcome.meter.touched);
     const touched = [

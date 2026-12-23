@@ -19,7 +19,7 @@ import {
   type RepositoryDirs,
 } from "./git-integrity.js";
 import { hookSourceDirs } from "../workspace/hook-source-dirs.js";
-import { removeTree } from "./remove-tree.js";
+import { deleteQuarantine, liveMarkerOf, refuseLive, removeTree } from "./remove-tree.js";
 import { runGit, SAFE_DIFF_FLAGS } from "./run-git.js";
 import { branchOf, worktreePathOf } from "./worktree-path.js";
 
@@ -232,7 +232,9 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
     // no git command runs in the worktree (its .git pointer may have been rewritten): the files
     // and git's admin entry go by file-system operations, then git forgets the worktree
     const admin = await adminEntryOf(dirs, worktreePath, input.gitDir);
-    await removeTree(worktreePath);
+    // a run that may still be in it (its live mark is there) stops the removal, the tree untouched
+    refuseLive(worktreePath);
+    await removeTree(worktreePath, { worktreeOf: worktreePath });
     if (admin !== undefined) await removeTree(admin, { quarantineIn: dirs.commonDir });
     await inRepository(input.repoPath, dirs, ["worktree", "prune"]);
     const branch = branchOf(input.executionId);
@@ -269,7 +271,11 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
     worktree: WorktreeRef,
     paths: readonly string[],
     refs: readonly string[],
+    options: { readonly hardLinks?: boolean } = {},
   ): Promise<readonly string[]> {
+    // a file linked twice matters on macOS only: elsewhere a hard link cannot leave the sandbox's
+    // mount (EXDEV), and build tools (cargo, pnpm) make them inside the worktree all the time
+    const hardLinks = options.hardLinks ?? process.platform === "darwin";
     const wanted = new Set(paths);
     const found = new Set<string>();
     const listings = [
@@ -294,7 +300,10 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
       const stat = await lstat(join(worktree.worktreePath, path)).catch(() => undefined);
       // a symbolic link, or a file linked twice (a hard link to one outside the worktree would
       // make a write through the worktree land there)
-      if (stat?.isSymbolicLink() === true || (stat?.isFile() === true && stat.nlink > 1)) {
+      if (
+        stat?.isSymbolicLink() === true ||
+        (hardLinks && stat?.isFile() === true && stat.nlink > 1)
+      ) {
         found.add(path);
       }
     }
@@ -319,12 +328,34 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
    * its directory and git's admin entry for it go by file-system operations (links removed, never
    * followed). Its branch stays in the repository, for a human to look at.
    */
+  /**
+   * The quarantines a removal left behind under the worktree root (it could not prove its tree
+   * safe to remove, or it was cut off), removed now — but not one whose run may still be live.
+   * Gives the ones kept.
+   */
+  async sweepQuarantines(): Promise<readonly string[]> {
+    const root = this.settings.worktreeRoot;
+    const kept: string[] = [];
+    for (const name of await readdir(root).catch(() => [] as string[])) {
+      if (!name.startsWith(".sf-removing-")) continue;
+      const quarantine = join(root, name);
+      const inside = await readdir(quarantine).catch(() => [] as string[]);
+      if (inside.some((entry) => existsSync(liveMarkerOf(join(root, entry))))) {
+        kept.push(quarantine);
+        continue;
+      }
+      await deleteQuarantine(quarantine).catch(() => kept.push(quarantine));
+    }
+    return kept;
+  }
+
   async discardTampered(worktree: WorktreeRef): Promise<void> {
     // the recorded gitdir is git's admin entry for a worktree, never anything else
     if (basename(dirname(worktree.gitDir)) !== "worktrees") {
       throw new InvalidTargetError(`"${worktree.gitDir}" is not a worktree's gitdir: not removed`);
     }
     // the admin entry goes even when the worktree cannot: git must not use it again
+    refuseLive(worktree.worktreePath);
     const failures: unknown[] = [];
     await removeTree(worktree.worktreePath).catch((error: unknown) => failures.push(error));
     await removeTree(worktree.gitDir, { quarantineIn: dirname(dirname(worktree.gitDir)) }).catch(

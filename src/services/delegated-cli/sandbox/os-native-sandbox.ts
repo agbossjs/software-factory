@@ -254,9 +254,13 @@ export class OsNativeSandbox implements SandboxBackend {
         }
         if (fronting !== undefined) {
           await writeFile(join(runDir, "forwarder.cjs"), FORWARDER_SCRIPT, { mode: 0o444 });
-          proxy = await startLocalModelProxy(proxySettingsFor(fronting, token, scope.model), {
-            socketPath: join(runDir, "model.sock"),
-          });
+          proxy = await startLocalModelProxy(
+            proxySettingsFor(fronting, token, scope.model),
+            {
+              socketPath: join(runDir, "model.sock"),
+            },
+            this.deps.clock,
+          );
         }
         // the target's code gets no Unix socket at all; a vendor session needs one, to its proxy
         await writeFile(
@@ -305,9 +309,11 @@ export class OsNativeSandbox implements SandboxBackend {
       );
       const hidden = [...new Set([...homes, ...sharedTmp, dirname(userTmp), userTmp])];
       if (fronting !== undefined) {
-        proxy = await startLocalModelProxy(proxySettingsFor(fronting, token, scope.model), {
-          port: 0,
-        });
+        proxy = await startLocalModelProxy(
+          proxySettingsFor(fronting, token, scope.model),
+          { port: 0 },
+          this.deps.clock,
+        );
       }
       const profile = seatbeltProfile({
         worktreePath,
