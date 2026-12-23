@@ -32,7 +32,12 @@ import { UNISOLATED_HOST_MODE } from "./sandbox/host-post-check-sandbox.js";
 import { sandboxFor } from "./sandbox/sandbox-for.js";
 import { runSession, type SessionOutcome } from "./spawn-session.js";
 import { parserFor } from "./stream-parsers/index.js";
-import { insideOf, WorkspaceBoundaryGuard, writesOutside } from "./workspace-boundary-guard.js";
+import {
+  insideOf,
+  WorkspaceBoundaryGuard,
+  writesOutside,
+  type WorkspaceSnapshot,
+} from "./workspace-boundary-guard.js";
 
 export interface DelegatedSessionRequest {
   readonly cli: DelegatedCliKind;
@@ -43,6 +48,8 @@ export interface DelegatedSessionRequest {
   readonly worktreePath: string;
   /** The gitdir the factory recorded for the worktree: every git command names it. */
   readonly gitDir: string;
+  /** The worktree's git metadata digest recorded when it was made: the snapshot must match it. */
+  readonly metadataDigest: string;
   readonly policy: BoundaryPolicy;
   readonly limits: SessionLimits;
   readonly signal: AbortSignal;
@@ -132,10 +139,10 @@ export class DelegatedCliSessionRunner {
       });
     }
     const guard = new WorkspaceBoundaryGuard(this.gitReads, this.gitWrites, request.policy);
-    const snapshot = await guard.snapshot({
-      worktreePath: request.worktreePath,
-      gitDir: request.gitDir,
-    });
+    const snapshot = await guard.snapshot(
+      { worktreePath: request.worktreePath, gitDir: request.gitDir },
+      request.metadataDigest,
+    );
     const launch = launchOf(
       {
         cli: request.cli,
@@ -190,9 +197,10 @@ export class DelegatedCliSessionRunner {
 
     const bad = [...inspection.violations, ...outside];
     if (bad.length > 0) {
-      // tampered git metadata cannot be reverted with git: the worktree is lost and its undo removes it
-      if (!inspection.tampered) await guard.revert(snapshot);
-      throw new BoundaryViolationError(bad, finish("boundary-violation"));
+      // tampered git metadata cannot be reverted with git: the worktree is discarded without git
+      const refusal = new BoundaryViolationError(bad, finish("boundary-violation"));
+      await this.#undo(guard, snapshot, inspection.tampered, refusal);
+      throw refusal;
     }
     if (outcome.cancelled) {
       await guard.revert(snapshot);
@@ -221,10 +229,26 @@ export class DelegatedCliSessionRunner {
     await this.#contain(request.worktreePath);
     const after = await guard.inspect(snapshot);
     if (after.violations.length > 0) {
-      if (!after.tampered) await guard.revert(snapshot);
-      throw new BoundaryViolationError(after.violations, finish("boundary-violation"));
+      const refusal = new BoundaryViolationError(after.violations, finish("boundary-violation"));
+      await this.#undo(guard, snapshot, after.tampered, refusal);
+      throw refusal;
     }
     return { digest, report, postCheck: { exitCode: check.exitCode, ok: check.exitCode === 0 } };
+  }
+
+  /** Reverts a worktree, or discards one whose git metadata cannot be trusted; a failure is the refusal's cause. */
+  async #undo(
+    guard: WorkspaceBoundaryGuard,
+    snapshot: WorkspaceSnapshot,
+    tampered: boolean,
+    refusal: BoundaryViolationError,
+  ): Promise<void> {
+    try {
+      if (tampered) await guard.discard(snapshot);
+      else await guard.revert(snapshot);
+    } catch (cleanup) {
+      Object.assign(refusal, { cause: cleanup });
+    }
   }
 
   /**
