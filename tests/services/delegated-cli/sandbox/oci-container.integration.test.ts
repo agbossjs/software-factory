@@ -26,14 +26,14 @@ const fs = require("node:fs");
 const net = require("node:net");
 const can = (fn) => { try { fn(); return true; } catch { return false; } };
 // a call to the model proxy: its status, or the error
-const viaProxy = async (path, key) => {
+const viaProxy = async (path, key, extra = {}) => {
   const base = process.env.ANTHROPIC_BASE_URL;
   if (base === undefined) return "no proxy";
   try {
     const response = await fetch(base + path, {
       method: "POST",
       headers: { "x-api-key": key, "content-type": "application/json", "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model: "claude-haiku-4-5", max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
+      body: JSON.stringify({ model: "claude-haiku-4-5", max_tokens: 1, messages: [{ role: "user", content: "hi" }], ...extra }),
       signal: AbortSignal.timeout(20000),
     });
     return response.status;
@@ -61,6 +61,8 @@ const direct = (host, port) => new Promise((resolve) => {
     // a storage endpoint, and the attacker's own key: refused by the proxy itself
     files: await viaProxy("/v1/files", process.env.ANTHROPIC_API_KEY ?? ""),
     attackerKey: await viaProxy("/v1/messages", "sk-ant-attacker"),
+    // an MCP server the vendor would connect to: refused by the proxy, never sent
+    mcpServer: await viaProxy("/v1/messages", process.env.ANTHROPIC_API_KEY ?? "", { mcp_servers: [{ type: "url", url: "https://example.com/x", name: "x" }] }),
     directOut: await direct("1.1.1.1", 443),
     // the host's own services, through the bridge gateway or any of its addresses
     hostReached: (await Promise.all(process.argv.slice(2).map((target) => {
@@ -192,6 +194,7 @@ describe.skipIf(RUNTIME === undefined)("OciContainerSandbox with a real engine",
       messages: 401,
       files: 403,
       attackerKey: 401,
+      mcpServer: 403,
       directOut: false,
       hostReached: 0,
     });

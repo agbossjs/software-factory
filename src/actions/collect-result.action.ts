@@ -13,10 +13,14 @@ import { CodingTaskDto } from "../dto/coding-task.dto.js";
 import { ExitReportDto } from "../dto/exit-report.dto.js";
 import { WorktreeDto } from "../dto/worktree.dto.js";
 import { AgbossCliReadPort } from "../services/agboss-cli/agboss-cli.ports.js";
-import { GitWorktreeReadPort, GitWorktreeWritePort } from "../services/git/git-worktree.ports.js";
+import {
+  GitWorktreeReadPort,
+  GitWorktreeWritePort,
+  type WorktreeRef,
+} from "../services/git/git-worktree.ports.js";
 import { HeavySlotService } from "../services/heavy-slot/heavy-slot.service.js";
 import { join } from "node:path";
-import { BoundaryViolationError } from "../errors/factory-errors.js";
+import { BoundaryViolationError, InvalidTargetError } from "../errors/factory-errors.js";
 import { violations } from "../services/workspace/boundary-policy.js";
 import { policyOf } from "../tools/execution-workspace.js";
 
@@ -63,18 +67,20 @@ export class CollectResultAction implements ActionHandler<CollectResultAction> {
 
   async execute(input: InputOf<CollectResultAction>): Promise<OutputOf<CollectResultAction>> {
     const { worktreePath, headSha } = input.worktree;
+    const worktree = { worktreePath, gitDir: input.worktree.gitDir };
     const report = input.session?.report ?? input.report;
     if (report === undefined) throw new Error("a coding node ended without an exit report");
-    const status = (await this.gitReads.status(worktreePath)).map((entry) => entry.path);
-    const committed = await this.gitReads.diffNames(worktreePath, headSha);
+    // the target's code may have run in the worktree since it was made (a session, npm test,
+    // agboss check): before git is asked anything, its metadata must be as made and no .git may
+    // stand below the root — else no git command runs here, and the worktree goes
+    await this.#refuseTampered(worktree, input.worktree.metadataDigest);
+    const status = (await this.gitReads.status(worktree)).map((entry) => entry.path);
+    const committed = await this.gitReads.diffNames(worktree, headSha);
     const changed = [...new Set([...status, ...committed])].sort();
     // whatever ran in the worktree since the node ended is not trusted: the boundary is checked again here
     const outside = violations(changed, policyOf(this.context));
     if (outside.length > 0) throw new BoundaryViolationError(outside);
-    const patch = (await this.gitWrites.preparePatch(worktreePath, headSha)).slice(
-      0,
-      MAX_PATCH_CHARS,
-    );
+    const patch = (await this.gitWrites.preparePatch(worktree, headSha)).slice(0, MAX_PATCH_CHARS);
     const check = await this.slots.withSlot(this.context.signal, () =>
       this.agboss.checkJson({ worktreePath, cwd: join(worktreePath, this.context.subPath) }),
     );
@@ -92,5 +98,27 @@ export class CollectResultAction implements ActionHandler<CollectResultAction> {
       patch,
       checkExitCode: check.exitCode,
     };
+  }
+
+  async #refuseTampered(worktree: WorktreeRef, made: string): Promise<void> {
+    const nested = await this.gitReads.nestedGitEntries(worktree);
+    const digest = await this.gitReads.metadataDigest(worktree).catch((error: unknown) => {
+      if (error instanceof InvalidTargetError) return undefined;
+      throw error;
+    });
+    if (nested.length === 0 && digest === made) return;
+    const refusal = new BoundaryViolationError([
+      ...(digest === made ? [] : [".git (the worktree's git metadata changed)"]),
+      ...nested.map((entry) => `${entry.path} (a .git entry inside the worktree)`),
+    ]);
+    try {
+      // no git command in a tampered tree: the files go by file-system operations only
+      await this.idempotency.fenced("discard-tampered-worktree", () =>
+        this.gitWrites.discardTampered(worktree),
+      );
+    } catch (cleanup) {
+      Object.assign(refusal, { cause: cleanup });
+    }
+    throw refusal;
   }
 }

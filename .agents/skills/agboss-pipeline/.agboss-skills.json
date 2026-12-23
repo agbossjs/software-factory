@@ -1,12 +1,12 @@
 {
-  "version": "0.1.2",
+  "version": "0.1.3",
   "apiLine": "0.1",
   "revision": 0,
   "files": {
-    "SKILL.md": "sha256-4646f35578f7a9d13d3271fb1e4dc0ff54555838cb848efc890d09124d6e80ff",
+    "SKILL.md": "sha256-01f4d5eb0bf7d71249c74aa18a94ae73f55181dbcc9f7f39ee5d8185f9de26f0",
     "playbooks/01-day0-and-static-gates.md": "sha256-68b5072c8b275486d03ee7c5bb30b3e6a3dc296324775aa4f753e5003857e039",
     "playbooks/02-seeding-approvals-and-judge-gate.md": "sha256-c75464b2af57c6c60860c14a7495cfa3b3cf552957d2150ba7e46a023db6a7a0",
-    "playbooks/03-eval-gating-and-rollout.md": "sha256-ccb1506244edfade921fb5c888b33c88036d084b71c33236444bbd282ca4167f",
-    "playbooks/04-ci-blueprints-and-attestation.md": "sha256-8abe4a3c391e68f04b20b5b8d56751409935ecc8dd93f29ac7ed1a7311a69061"
+    "playbooks/03-eval-gating-and-rollout.md": "sha256-2dd2ade1894b00eed70f2897b041aa8fc3c1aea289185b485bdf5d3ba97759b8",
+    "playbooks/04-ci-blueprints-and-attestation.md": "sha256-8f856967c6fe93597ee74ef8643a9fb98f8c227d1b9c2eed26f7b0b9cb8def52"
   }
 }

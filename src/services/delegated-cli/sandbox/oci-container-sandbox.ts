@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { basename, join, relative } from "node:path";
+import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Clock } from "@agboss/core";
 import { ms } from "@agboss/core/units";
@@ -30,11 +31,14 @@ import {
   type SandboxProcess,
   type StartSandboxProcess,
 } from "./sandbox-command.js";
+import { exactModelOf } from "./model-request-policy.js";
 import { credentialOf, VENDOR_FRONTING, type VendorFronting } from "./vendor-access.js";
 import { checkedWorktree } from "./worktree-root.js";
 
-/** The model proxy's script, mounted into the proxy container (Node runs it, types stripped). */
-const PROXY_SCRIPT = fileURLToPath(new URL("./model-proxy.ts", import.meta.url));
+/** The model proxy's scripts, mounted into the proxy container (Node runs them, types stripped). */
+const PROXY_SCRIPTS = ["./model-proxy.ts", "./model-request-policy.ts"].map((file) =>
+  fileURLToPath(new URL(file, import.meta.url)),
+);
 
 /** Variables the runtime client itself needs to find its engine and its config. */
 const CLIENT_VARIABLES = [
@@ -79,8 +83,21 @@ export interface OciContainerDeps {
   readonly newId?: () => string;
   /** The run's token; default 32 random bytes. */
   readonly newToken?: () => string;
-  /** This factory process, as the label of what it starts: `<host>:<pid>`. */
+  /** Whether names differ by letter case in a directory; default a probe on disk. */
+  readonly caseSensitive?: (dir: string) => Promise<boolean>;
+  /** This factory process, as the label of what it starts: `<host>:<pid>:<start time>`. */
   readonly owner?: string;
+}
+
+/** Whether names that differ only by letter case are different files in `dir` (a probe). */
+export async function caseSensitiveAt(dir: string): Promise<boolean> {
+  const probe = await mkdtemp(join(dir, ".sf-case-"));
+  try {
+    await writeFile(join(probe, "CASE"), "");
+    return (await lstat(join(probe, "case")).catch(() => undefined)) === undefined;
+  } finally {
+    await rm(probe, { recursive: true, force: true });
+  }
 }
 
 /** Whether `version` (`28.1.1`, `28.0.0-rc.1`) is at least `[major, minor]`. */
@@ -94,21 +111,39 @@ export function versionAtLeast(
   return have > major || (have === major && haveMinor >= minor);
 }
 
-/** `<host>:<pid>` of this factory process: what its containers are labelled with. */
-export const factoryOwner = (): string => `${hostname()}:${String(process.pid)}`;
+/** A process's start time as `ps` prints it (`Mon_Dec_23_16-27-47_2026`), or `undefined` when it is gone. */
+async function startOf(run: RunSandboxCommand, pid: number): Promise<string | undefined> {
+  const listed = await run(
+    "/bin/ps",
+    ["-o", "lstart=", "-p", String(pid)],
+    { PATH: "/usr/bin:/bin", LC_ALL: "C" },
+    COMMAND_MS,
+  );
+  // no ":" in it: the owner label is ":"-separated
+  const started = listed.stdout.trim().split(/\s+/u).join("_").replaceAll(":", "-");
+  return listed.exitCode === 0 && started !== "" ? started : undefined;
+}
 
-/** Whether the process of an owner label is alive on this host (`undefined`: not this host's). */
-function ownerAlive(owner: string): boolean | undefined {
-  const at = owner.lastIndexOf(":");
-  if (at < 0 || owner.slice(0, at) !== hostname()) return undefined;
-  const pid = Number(owner.slice(at + 1));
+/**
+ * `<host>:<pid>:<start time>` of this factory process: what its containers are labelled with. The
+ * start time tells this process from a later one that got the same pid.
+ */
+export async function factoryOwner(run: RunSandboxCommand): Promise<string> {
+  return `${hostname()}:${String(process.pid)}:${(await startOf(run, process.pid)) ?? "unknown"}`;
+}
+
+/**
+ * Whether the factory of an owner label is alive on this host (`undefined`: not this host's). A
+ * pid now held by a process that started at another time is a factory that is gone.
+ */
+async function ownerAlive(run: RunSandboxCommand, owner: string): Promise<boolean | undefined> {
+  const parts = owner.split(":");
+  const started = parts.pop() ?? "";
+  const pid = Number(parts.pop());
+  if (parts.join(":") !== hostname()) return undefined;
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as { code?: unknown }).code === "EPERM";
-  }
+  const now = await startOf(run, pid);
+  return now !== undefined && now === started;
 }
 
 /**
@@ -169,12 +204,19 @@ export class OciContainerSandbox implements SandboxBackend {
     const runtime = await this.#runtime();
     // the worktree the execution names, checked: a .git link would make the mount follow it
     const { root, dotGit } = await checkedWorktree(this.mode, scope.worktreePath);
+    // on a file system that folds case, ".GIT" is another name for the read-only ".git" bind:
+    // the container could rewrite the pointer through the read-write worktree mount
+    if (!(await (this.deps.caseSensitive ?? caseSensitiveAt)(dirname(root)))) {
+      throw this.#unavailable(
+        `the worktree ${root} is on a file system that does not tell letter case apart (.GIT is .git there): put the worktree root on a case-sensitive volume, or use isolation: os-sandbox`,
+      );
+    }
     const inside = relative(scope.worktreePath, launch.cwd);
     if (inside.startsWith("..")) throw this.#unavailable(`${launch.cwd} is outside the worktree`);
     const cwd = join(root, inside);
     const fronting = this.#frontingOf(scope);
     const names = sessionNamesOf((this.deps.newId ?? randomUUID)());
-    const owner = this.deps.owner ?? factoryOwner();
+    const owner = this.deps.owner ?? (await factoryOwner(this.deps.run));
     const token = (this.deps.newToken ?? (() => randomBytes(32).toString("hex")))();
     const workerEnv = this.#clientEnv(
       fronting === undefined ? {} : { [fronting.vendor.tokenVariable]: token },
@@ -216,9 +258,17 @@ export class OciContainerSandbox implements SandboxBackend {
     try {
       let proxyAddress: string | undefined;
       if (fronting !== undefined) {
-        proxyAddress = await this.#startProxy(runtime, names, owner, token, fronting, (started) => {
-          proxy = started;
-        });
+        proxyAddress = await this.#startProxy(
+          runtime,
+          names,
+          owner,
+          token,
+          fronting,
+          scope.model,
+          (started) => {
+            proxy = started;
+          },
+        );
       }
       return {
         launch: {
@@ -323,6 +373,7 @@ export class OciContainerSandbox implements SandboxBackend {
       readonly credential: string;
       readonly auth: string;
     },
+    model: string | undefined,
     onStarted: (proxy: SandboxProcess) => void,
   ): Promise<string> {
     const env = this.#clientEnv({});
@@ -346,7 +397,9 @@ export class OciContainerSandbox implements SandboxBackend {
         names,
         owner,
         image: proxyImage,
-        scriptPath: PROXY_SCRIPT,
+        scriptPaths: PROXY_SCRIPTS,
+        flavor: fronting.vendor.flavor,
+        model: exactModelOf(fronting.vendor.flavor, model),
         upstream: fronting.vendor.upstream,
         routes: fronting.vendor.routes,
         auth: fronting.auth,
@@ -444,7 +497,7 @@ export class OciContainerSandbox implements SandboxBackend {
       }
       for (const line of listed.stdout.split("\n")) {
         const [name = "", owner = ""] = line.trim().split("\t");
-        if (name === "" || ownerAlive(owner) !== false) continue;
+        if (name === "" || (await ownerAlive(this.deps.run, owner)) !== false) continue;
         const removed = await this.deps.run(runtime, [...remove, name], env, COMMAND_MS);
         if (removed.exitCode !== 0 && !/no such|not found/iu.test(removed.stderr)) {
           throw new ContainmentError(`cannot remove ${name}, left by a factory that is gone`);

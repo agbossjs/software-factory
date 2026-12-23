@@ -234,6 +234,7 @@ export class RefundWorkflowFinish {}
 
 ```ts file=src/refunds/workflows/refund/refund.workflow.ts
 import { Workflow, onStart, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { RefundAgent } from "../../agents/refund/refund.agent.js";
 import { SlackClientService } from "../../services/slack-client.service.js";
 import { RefundWorkflowFinish } from "./refund.workflow-finish.js";
@@ -242,7 +243,7 @@ import { RefundWorkflowStart } from "./refund.workflow-start.js";
 @Workflow({
   name: "refund-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(RefundWorkflowStart)
       .toAgent(RefundAgent)
@@ -472,6 +473,7 @@ export class PurchaseWorkflowFinish {}
 
 ```ts file=src/purchases/workflows/purchase/purchase.workflow.ts
 import { Workflow, onStart, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { SpendingLimitExternalTask } from "../../external-tasks/spending-limit.external-task.js";
 import { PurchaseWorkflowFinish } from "./purchase.workflow-finish.js";
 import { PurchaseWorkflowStart } from "./purchase.workflow-start.js";
@@ -479,7 +481,7 @@ import { PurchaseWorkflowStart } from "./purchase.workflow-start.js";
 @Workflow({
   name: "purchase-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(PurchaseWorkflowStart) // the input, on the path (an agent or an action may build it)
       .toExternalTask(SpendingLimitExternalTask) // pauses; .onError(StepError.ExternalTask, …) may follow
