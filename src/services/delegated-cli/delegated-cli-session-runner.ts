@@ -46,6 +46,8 @@ export interface DelegatedSessionRequest {
   readonly isolation: IsolationMode;
   readonly task: string;
   readonly worktreePath: string;
+  /** The gitdir the factory recorded for the worktree: every git command names it. */
+  readonly gitDir: string;
   readonly policy: BoundaryPolicy;
   readonly limits: SessionLimits;
   readonly signal: AbortSignal;
@@ -144,7 +146,10 @@ export class DelegatedCliSessionRunner {
       });
     }
     const guard = new WorkspaceBoundaryGuard(this.gitReads, this.gitWrites, request.policy);
-    const snapshot = await guard.snapshot(request.worktreePath);
+    const snapshot = await guard.snapshot({
+      worktreePath: request.worktreePath,
+      gitDir: request.gitDir,
+    });
     const launch = launchOf(
       {
         cli: request.cli,
@@ -164,6 +169,7 @@ export class DelegatedCliSessionRunner {
       worktreePath: request.worktreePath,
       vendor: request.cli,
       imageCommand: [request.cli],
+      ...(request.model === undefined ? {} : { model: request.model }),
     });
     let outcome: SessionOutcome;
     try {

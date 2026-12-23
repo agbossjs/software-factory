@@ -6,9 +6,10 @@ import type { Clock } from "@agboss/core";
 import { IsolationMode } from "../../../config/factory-config.js";
 import { FactorySandboxUnavailableError } from "../../../errors/factory-errors.js";
 import type { CliLaunch } from "../cli-launch.js";
-import { bwrapArgs, SANDBOX_HOME } from "./bwrap-args.js";
+import { bwrapArgs, SANDBOX_HOME, SYSTEM_ROOTS } from "./bwrap-args.js";
 import { startLocalModelProxy, type LocalModelProxy } from "./local-model-proxy.js";
 import type { ModelProxySettings, UpstreamAuth } from "./model-proxy.js";
+import { exactModelOf } from "./model-request-policy.js";
 import { FORWARDER_SCRIPT, SUPERVISOR_SCRIPT } from "./run-helpers.js";
 import { findExecutable } from "./find-executable.js";
 import { ProcessTracker } from "./process-tracker.js";
@@ -34,13 +35,19 @@ const proxySettingsFor = (
     readonly auth: UpstreamAuth;
   },
   token: string,
-): ModelProxySettings => ({
-  upstream: fronting.vendor.upstream,
-  routes: fronting.vendor.routes,
-  runToken: token,
-  auth: fronting.auth,
-  credential: fronting.credential,
-});
+  model: string | undefined,
+): ModelProxySettings => {
+  const exact = exactModelOf(fronting.vendor.flavor, model);
+  return {
+    upstream: fronting.vendor.upstream,
+    routes: fronting.vendor.routes,
+    runToken: token,
+    auth: fronting.auth,
+    credential: fronting.credential,
+    flavor: fronting.vendor.flavor,
+    ...(exact === undefined ? {} : { model: exact }),
+  };
+};
 
 /** `fn` run at most once; later calls share the first call's promise. */
 function once(fn: () => Promise<void>): () => Promise<void> {
@@ -199,6 +206,33 @@ export class OsNativeSandbox implements SandboxBackend {
       }
       return prefixes;
     };
+    /**
+     * A vendor session's root is an allowlist (SYSTEM_ROOTS): the CLI's and node's installations
+     * elsewhere are added, read-only. One that holds the worktree is refused.
+     */
+    const toolchainOutside = (hidden: readonly string[]): string[] => {
+      const prefixes = [
+        ...new Set(
+          [executable, node].flatMap((path) => (path === undefined ? [] : [installPrefixOf(path)])),
+        ),
+      ].filter(
+        (prefix) =>
+          !SYSTEM_ROOTS.some((root) => isInside(prefix, root)) &&
+          !hidden.some((dir) => isInside(prefix, dir)),
+      );
+      for (const prefix of prefixes) {
+        if (
+          prefix === "/" ||
+          isInside(worktreePath, prefix) ||
+          hidden.some((dir) => isInside(dir, prefix))
+        ) {
+          throw this.#unavailable(
+            `the CLI's installation ${prefix} would expose a hidden directory or the worktree's surroundings`,
+          );
+        }
+      }
+      return prefixes;
+    };
     // the run's private directory: outside every view of the sandbox, 0700
     const userTmp = await realpath(tmpdir());
     const runDir = await mkdtemp(join(userTmp, "sf-run-"));
@@ -220,16 +254,22 @@ export class OsNativeSandbox implements SandboxBackend {
         }
         if (fronting !== undefined) {
           await writeFile(join(runDir, "forwarder.cjs"), FORWARDER_SCRIPT, { mode: 0o444 });
-          proxy = await startLocalModelProxy(proxySettingsFor(fronting, token), {
+          proxy = await startLocalModelProxy(proxySettingsFor(fronting, token, scope.model), {
             socketPath: join(runDir, "model.sock"),
           });
         }
-        await writeFile(join(runDir, "filter.bpf"), sandboxSeccompFilter());
+        // the target's code gets no Unix socket at all; a vendor session needs one, to its proxy
+        await writeFile(
+          join(runDir, "filter.bpf"),
+          sandboxSeccompFilter(process.arch, { denyUnixSockets: fronting === undefined }),
+        );
+        const hidden = [...homes, "/tmp", "/var/tmp", "/run"];
         const args = bwrapArgs({
           worktreePath,
           dotGit,
           homePaths: homes,
-          readOnlyPaths: installsIn([...homes, "/tmp", "/var/tmp", "/run"]),
+          readOnlyPaths: installsIn(hidden),
+          toolchainPaths: fronting === undefined ? [] : toolchainOutside(hidden),
           cwd,
           model:
             fronting === undefined || node === undefined
@@ -265,7 +305,9 @@ export class OsNativeSandbox implements SandboxBackend {
       );
       const hidden = [...new Set([...homes, ...sharedTmp, dirname(userTmp), userTmp])];
       if (fronting !== undefined) {
-        proxy = await startLocalModelProxy(proxySettingsFor(fronting, token), { port: 0 });
+        proxy = await startLocalModelProxy(proxySettingsFor(fronting, token, scope.model), {
+          port: 0,
+        });
       }
       const profile = seatbeltProfile({
         worktreePath,
@@ -361,7 +403,11 @@ export class OsNativeSandbox implements SandboxBackend {
     );
     const env: Record<string, string> = Object.fromEntries(
       Object.entries(launch.env).filter(
-        ([key]) => !(HOME_POINTERS as readonly string[]).includes(key) && !credentials.has(key),
+        ([key]) =>
+          !(HOME_POINTERS as readonly string[]).includes(key) &&
+          !credentials.has(key) &&
+          // a proxy the host names is no way out of a sandbox with no network: never inherited
+          !/^(?:http|https|all|no|ftp)_proxy$/iu.test(key),
       ),
     );
     if (model === undefined) return env;

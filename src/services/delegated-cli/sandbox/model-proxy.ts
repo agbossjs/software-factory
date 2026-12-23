@@ -14,6 +14,8 @@ import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { fileURLToPath } from "node:url";
+// the .ts extension: the proxy container runs these files with Node's type stripping
+import { allowedBetas, requestProblem, type ModelFlavor } from "./model-request-policy.ts";
 
 /** How the proxy presents the real credential upstream. */
 export type UpstreamAuth = "x-api-key" | "bearer" | "bearer-oauth";
@@ -28,6 +30,10 @@ export interface ModelProxySettings {
   readonly auth: UpstreamAuth;
   /** The real credential: never sent to, nor readable from, the sandbox. */
   readonly credential: string;
+  /** Which API the bodies are for: what a body may ask is checked per API. */
+  readonly flavor: ModelFlavor;
+  /** The session's model, when the factory knows its exact id: any other is refused. */
+  readonly model?: string;
 }
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
@@ -77,7 +83,20 @@ export function proxySettingsOf(
   }
   const credential = env["MODEL_PROXY_CREDENTIAL"] ?? "";
   if (credential === "") throw new Error("MODEL_PROXY_CREDENTIAL is empty");
-  return { upstream: url.origin, routes, runToken, auth, credential };
+  const flavor = env["MODEL_PROXY_FLAVOR"];
+  if (flavor !== "anthropic" && flavor !== "openai") {
+    throw new Error(`MODEL_PROXY_FLAVOR must be anthropic or openai, got "${flavor ?? ""}"`);
+  }
+  const model = env["MODEL_PROXY_MODEL"];
+  return {
+    upstream: url.origin,
+    routes,
+    runToken,
+    auth,
+    credential,
+    flavor,
+    ...(model === undefined || model === "" ? {} : { model }),
+  };
 }
 
 /** The token a client presented: its x-api-key, else its Authorization bearer. */
@@ -118,12 +137,16 @@ export function upstreamHeaders(
     if (value === undefined || !FORWARDED_HEADER.test(name)) continue;
     headers[name] = Array.isArray(value) ? value.join(", ") : value;
   }
+  // only the betas of the model call itself (MCP connectors, code execution, files are betas)
+  const beta = allowedBetas(headers["anthropic-beta"]);
+  if (beta === undefined) delete headers["anthropic-beta"];
+  else headers["anthropic-beta"] = beta;
   if (settings.auth === "x-api-key") headers["x-api-key"] = settings.credential;
   else headers["authorization"] = `Bearer ${settings.credential}`;
   if (settings.auth === "bearer-oauth") {
-    const beta = headers["anthropic-beta"];
+    const kept = headers["anthropic-beta"];
     headers["anthropic-beta"] =
-      beta === undefined ? "oauth-2025-04-20" : `${beta},oauth-2025-04-20`;
+      kept === undefined ? "oauth-2025-04-20" : `${kept},oauth-2025-04-20`;
   }
   return headers;
 }
@@ -167,15 +190,16 @@ function refuse(
   request: IncomingMessage,
   logRefusal: Logger,
 ): void {
+  const shownReason = reason.slice(0, 200);
   logRefusal({
     decision: "refused",
     status,
     method: request.method?.slice(0, 10),
     path: loggedPath(request.url),
-    reason,
+    reason: shownReason,
   });
   response.writeHead(status, { "content-type": "application/json", connection: "close" });
-  response.end(JSON.stringify({ error: { type: "factory_proxy", message: reason } }));
+  response.end(JSON.stringify({ error: { type: "factory_proxy", message: shownReason } }));
 }
 
 /** How a request goes upstream: `https.request` (a test passes one to a local server). */
@@ -189,11 +213,58 @@ function forward(
   send: SendUpstream,
   done: () => void,
 ): void {
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    done();
+  };
+  response.on("close", release);
+  // the whole body first (bounded): what it asks the vendor to do is checked before it leaves
+  const chunks: Buffer[] = [];
+  let size = 0;
+  request.on("data", (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      if (!response.headersSent)
+        refuse(response, 413, "the request body is too large", request, logRefusal);
+      request.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  request.on("error", () => response.destroy());
+  request.on("end", () => {
+    if (size > MAX_BODY_BYTES) return;
+    const body = Buffer.concat(chunks);
+    const path = (request.url ?? "/").split("?", 1)[0] ?? "/";
+    const problem = requestProblem(settings.flavor, path, body, settings.model);
+    if (problem !== undefined) {
+      refuse(response, 403, `the request asks the model API for ${problem}`, request, logRefusal);
+      return;
+    }
+    sendUpstreamRequest(logRefusal, request, response, settings, send, body);
+  });
+}
+
+function sendUpstreamRequest(
+  logRefusal: Logger,
+  request: IncomingMessage,
+  response: ServerResponse,
+  settings: ModelProxySettings,
+  send: SendUpstream,
+  body: Buffer,
+): void {
   const target = new URL(request.url ?? "/", settings.upstream);
-  let sent = 0;
   const upstream = send(
     target,
-    { method: request.method, headers: upstreamHeaders(request.headers, settings) },
+    {
+      method: request.method,
+      headers: {
+        ...upstreamHeaders(request.headers, settings),
+        "content-length": String(body.length),
+      },
+    },
     (answer) => {
       const headers: Record<string, string | string[]> = {};
       for (const [name, value] of Object.entries(answer.headers)) {
@@ -215,20 +286,8 @@ function forward(
       refuse(response, 502, "the model API could not be reached", request, logRefusal);
     else response.destroy();
   });
-  request.on("data", (chunk: Buffer) => {
-    sent += chunk.length;
-    if (sent > MAX_BODY_BYTES) {
-      upstream.destroy(new Error("body too large"));
-      if (!response.headersSent)
-        refuse(response, 413, "the request body is too large", request, logRefusal);
-      request.destroy();
-    }
-  });
-  request.pipe(upstream);
-  response.on("close", () => {
-    upstream.destroy();
-    done();
-  });
+  response.on("close", () => upstream.destroy());
+  upstream.end(body);
 }
 
 /** The proxy server, not yet listening. */
@@ -290,6 +349,13 @@ if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.
     process.stdin.resume();
   }
   createModelProxy(settings).listen(port, "0.0.0.0", () => {
-    log({ ready: true, listening: port, upstream: settings.upstream, routes: settings.routes });
+    log({
+      ready: true,
+      listening: port,
+      upstream: settings.upstream,
+      routes: settings.routes,
+      // with no exact model id the session's alias is resolved by its CLI: any chat model of the vendor
+      model: settings.model ?? "any chat model of the vendor (no exact id to pin)",
+    });
   });
 }

@@ -25,6 +25,7 @@ export interface CageHarness {
   readonly git: GitWorktreeService;
   readonly logger: MemoryLogger;
   readonly worktreePath: string;
+  readonly gitDir: string;
   readonly cliLog: string;
   readonly pidFile: string;
   run(over?: Partial<DelegatedSessionRequest>): ReturnType<DelegatedCliSessionRunner["run"]>;
@@ -93,6 +94,7 @@ export async function cageHarness(
     git,
     logger,
     worktreePath: handle.worktreePath,
+    gitDir: handle.gitDir,
     cliLog,
     pidFile,
     run: (over = {}) =>
@@ -102,6 +104,7 @@ export async function cageHarness(
         isolation,
         task: "Add a feature.",
         worktreePath: handle.worktreePath,
+        gitDir: handle.gitDir,
         policy: { subPath, allowedPaths: ["**"], allowCiWorkflowEdits: false },
         limits: LIMITS,
         signal: new AbortController().signal,

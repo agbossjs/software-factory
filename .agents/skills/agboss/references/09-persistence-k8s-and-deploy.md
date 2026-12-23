@@ -125,6 +125,7 @@ import {
   toFinish,
   Ttl,
 } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { WorkflowStartTextDto } from "@agboss/core/dto";
 import { ClaimAssessorAgent } from "../../agents/claim-assessor/claim-assessor.agent.js";
 import { ClaimAssessmentDto } from "../../dto/claim-assessment.dto.js";
@@ -140,7 +141,7 @@ const sameVersionOnly = (resume: IncompatibleResume): ResumeDecision =>
 @Workflow({
   name: "claim-workflow",
   version: "1.1.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(ClaimWorkflowStart)
       .toAgent(ClaimAssessorAgent)
@@ -354,7 +355,7 @@ Autoscaling.
 ## Several instances
 
 - **The lease.** `execute` / `resume` move a tree only while holding its lease (keyed by `tenantId`
-  and the root execution id, `seconds(30)`, renewed every 10 s and before every checkpoint write).
+  and the root execution id, `seconds(30)`, renewed every 7.5 s, a quarter of the lease, and before every checkpoint write).
   A holder that lost it stops: its call rejects with `ExecutionLeaseLostError` — no `.onError`, no
   failed record; the new holder owns the execution.
 - **Recovery.** Every instance looks for `running` roots at start and every 30 s, takes the lease of

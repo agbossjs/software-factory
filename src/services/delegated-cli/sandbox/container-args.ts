@@ -1,3 +1,5 @@
+import { basename } from "node:path";
+
 /** The proxy's port inside its container. */
 export const PROXY_PORT = 3128;
 
@@ -104,6 +106,13 @@ export function workerRunArgs(spec: WorkerArgs): string[] {
     `--workdir=${spec.cwd}`,
     "--env=HOME=/tmp/home",
     "--env=CI=1",
+    // no proxy of the docker client's config: the model proxy is reached directly, nothing else is
+    "--env=HTTP_PROXY=",
+    "--env=HTTPS_PROXY=",
+    "--env=http_proxy=",
+    "--env=https_proxy=",
+    "--env=NO_PROXY=*",
+    "--env=no_proxy=*",
     ...modelEnv,
     "--",
     spec.image,
@@ -117,11 +126,14 @@ export interface ProxyArgs {
   readonly owner: string;
   /** The proxy image's id, as checked. */
   readonly image: string;
-  /** The proxy script on the host, mounted read-only. */
-  readonly scriptPath: string;
+  /** The proxy's scripts on the host (model-proxy.ts, model-request-policy.ts), mounted read-only. */
+  readonly scriptPaths: readonly string[];
+  readonly flavor: string;
   readonly upstream: string;
   readonly routes: readonly string[];
   readonly auth: string;
+  /** The session's exact model id: the proxy refuses any other. */
+  readonly model: string | undefined;
 }
 
 /**
@@ -142,17 +154,21 @@ export function proxyRunArgs(spec: ProxyArgs): string[] {
     "--memory=256m",
     "--cpus=0.5",
     "--user=65534:65534",
-    `--mount=type=bind,src=${spec.scriptPath},dst=/model-proxy.ts,readonly`,
+    ...spec.scriptPaths.map(
+      (path) => `--mount=type=bind,src=${path},dst=/proxy/${basename(path)},readonly`,
+    ),
+    `--env=MODEL_PROXY_FLAVOR=${spec.flavor}`,
     `--env=MODEL_PROXY_UPSTREAM=${spec.upstream}`,
     `--env=MODEL_PROXY_ROUTES=${spec.routes.join(",")}`,
     `--env=MODEL_PROXY_AUTH=${spec.auth}`,
     `--env=MODEL_PROXY_PORT=${String(PROXY_PORT)}`,
     "--env=MODEL_PROXY_EXIT_ON_STDIN_END=1",
+    ...(spec.model === undefined ? [] : [`--env=MODEL_PROXY_MODEL=${spec.model}`]),
     "--env=MODEL_PROXY_RUN_TOKEN",
     "--env=MODEL_PROXY_CREDENTIAL",
     "--",
     spec.image,
     "node",
-    "/model-proxy.ts",
+    "/proxy/model-proxy.ts",
   ];
 }

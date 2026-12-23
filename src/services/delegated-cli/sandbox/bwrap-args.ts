@@ -14,6 +14,8 @@ export interface BwrapSpec {
    */
   readonly model:
     { readonly runDir: string; readonly node: string; readonly port: number } | undefined;
+  /** For a vendor session: the CLI's and node's installations outside the system roots, read-only. */
+  readonly toolchainPaths: readonly string[];
   readonly command: string;
   readonly args: readonly string[];
   /** The fd bwrap reads its seccomp program from (`seccomp-filter.ts`). */
@@ -31,6 +33,18 @@ export const SANDBOX_HOME = "/tmp/home";
  * its own with nothing but loopback: a vendor session reaches only the model proxy, through a Unix
  * socket and a forwarder on 127.0.0.1; a seccomp filter refuses io_uring and the kernel keyring.
  */
+/** What a vendor session sees of the host: the system's programs, libraries and configuration. */
+export const SYSTEM_ROOTS: readonly string[] = [
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/lib32",
+  "/lib64",
+  "/libx32",
+  "/etc",
+];
+
 /** Where the run's private directory appears inside the sandbox. */
 export const FACTORY_RUN_DIR = "/run/factory";
 
@@ -56,9 +70,14 @@ export function bwrapArgs(spec: BwrapSpec): string[] {
     "--unshare-cgroup-try",
     // every run: its own network namespace, loopback only (the host's abstract sockets stay out)
     "--unshare-net",
-    "--ro-bind",
-    "/",
-    "/",
+    // the target's code reads the host's tree (its toolchain is anywhere), with no Unix socket
+    // (seccomp); a vendor session, which needs one socket, reads an allowlisted root only
+    ...(spec.model === undefined
+      ? ["--ro-bind", "/", "/"]
+      : SYSTEM_ROOTS.flatMap((path) => ["--ro-bind-try", path, path])),
+    ...(spec.model === undefined
+      ? []
+      : spec.toolchainPaths.flatMap((path) => ["--ro-bind", path, path])),
     "--dev",
     "/dev",
     "--proc",
