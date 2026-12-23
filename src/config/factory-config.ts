@@ -54,7 +54,16 @@ export interface ContainerSettings {
   readonly egress: ContainerEgress;
   /** The image the model proxy runs on (a stock Node image, pinned by digest). */
   readonly proxyImage: string;
+  /**
+   * The proxy container's memory limit (`docker run --memory`), default DEFAULT_PROXY_MEMORY: above
+   * the proxy's own byte budget for bodies in flight (64 MiB, each held a few times while it is
+   * checked), so a session's requests cannot exhaust it.
+   */
+  readonly proxyMemory?: string;
 }
+
+/** The proxy container's memory limit when the profile names none. */
+export const DEFAULT_PROXY_MEMORY = "512m";
 
 /** The proxy's image when the profile names none. */
 export const DEFAULT_PROXY_IMAGE =

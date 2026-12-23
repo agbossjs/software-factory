@@ -10,6 +10,7 @@ import {
   ContainerRuntime,
   IsolationMode,
   type ContainerSettings,
+  DEFAULT_PROXY_MEMORY,
 } from "../../../config/factory-config.js";
 import {
   ContainmentError,
@@ -413,6 +414,7 @@ export class OciContainerSandbox implements SandboxBackend {
         upstream: fronting.vendor.upstream,
         routes: fronting.vendor.routes,
         auth: fronting.auth,
+        memory: this.settings.proxyMemory ?? DEFAULT_PROXY_MEMORY,
       }),
       // the token and the credential, by name: in the client's environment, on no command line
       this.#clientEnv({

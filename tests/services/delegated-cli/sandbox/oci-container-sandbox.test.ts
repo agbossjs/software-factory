@@ -216,9 +216,11 @@ describe("the session container's command line", () => {
       upstream: "https://api.anthropic.com",
       routes: ["POST /v1/messages"],
       auth: "x-api-key",
+      memory: "768m",
     });
     expect(args).toEqual(
       expect.arrayContaining([
+        "--memory=768m",
         "--interactive",
         "--rm",
         "--read-only",

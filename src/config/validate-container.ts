@@ -2,6 +2,7 @@ import {
   ContainerEgress,
   ContainerRuntime,
   DEFAULT_PROXY_IMAGE,
+  DEFAULT_PROXY_MEMORY,
   type ContainerSettings,
 } from "./factory-config.js";
 
@@ -10,7 +11,8 @@ type Json = Readonly<Record<string, unknown>>;
 const isRecord = (value: unknown): value is Json =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const KEYS = new Set(["runtime", "image", "egress", "proxyImage"]);
+const KEYS = new Set(["runtime", "image", "egress", "proxyImage", "proxyMemory"]);
+const SIZE = /^[1-9]\d{0,5}[mg]$/u;
 
 /** An image reference: no whitespace, no option-looking leading dash. */
 const IMAGE = /^[a-z0-9][a-z0-9._/:@-]{0,254}$/u;
@@ -28,7 +30,10 @@ export function containerOf(raw: unknown, issues: string[]): ContainerSettings |
   for (const key of Object.keys(raw)) {
     if (!KEYS.has(key)) issues.push(`container.${key} is not a container setting`);
   }
-  const { runtime, image, egress, proxyImage } = raw;
+  const { runtime, image, egress, proxyImage, proxyMemory } = raw;
+  if (proxyMemory !== undefined && (typeof proxyMemory !== "string" || !SIZE.test(proxyMemory))) {
+    issues.push('container.proxyMemory must be a size like "512m" or "1g"');
+  }
   if (runtime !== undefined && !(Object.values(ContainerRuntime) as unknown[]).includes(runtime)) {
     issues.push(`container.runtime must be one of ${Object.values(ContainerRuntime).join(", ")}`);
   }
@@ -47,5 +52,6 @@ export function containerOf(raw: unknown, issues: string[]): ContainerSettings |
     image: image as string,
     egress: (egress as ContainerEgress | undefined) ?? ContainerEgress.Proxy,
     proxyImage: (proxyImage as string | undefined) ?? DEFAULT_PROXY_IMAGE,
+    proxyMemory: (proxyMemory as string | undefined) ?? DEFAULT_PROXY_MEMORY,
   };
 }
