@@ -10,21 +10,22 @@ import {
   rename,
   rm,
   rmdir,
+  writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 /**
- * The factory's removals of a worktree (or of entries of it) assume no live adversary: they run
- * only once it is proven that no process holds or works in what is removed (`lsof`), and on macOS
- * — where a process that escaped `os-sandbox` may hold nothing and still act (the documented
- * `acceptUntrackedSpawnRisk` gap) — the removal itself runs under `sandbox-exec`, allowed to write
- * in the quarantine only, so a raced path cannot reach outside it. What cannot be proven is not
- * removed: the tree stays in its quarantine, named in the error.
+ * The factory's removals of a worktree (or of entries of it) assume no live adversary, and that is
+ * a precondition, per mode: a run marks the worktree live (`<worktree>.live`, outside every
+ * sandbox's reach) before its sandbox starts, and only the sandbox's own proof that the run is
+ * over clears the mark — the containers removed and that confirmed, bwrap's PID namespace gone with
+ * the run, the host session's process group reaped and nothing left holding the worktree. A
+ * worktree with its mark is not removed: the error names the mark. On macOS, where a process that
+ * escaped `os-sandbox` may outlive all of that, the removal also runs under `sandbox-exec`,
+ * allowed to write in its quarantine only.
  */
 export interface RemovalDeps {
   readonly platform: NodeJS.Platform;
-  /** Whether a process holds or works in `dir`: `undefined` when that cannot be told. */
-  readonly alive: (dir: string) => Promise<boolean | undefined>;
   readonly run: (
     command: string,
     args: readonly string[],
@@ -39,34 +40,36 @@ const runFile: RemovalDeps["run"] = (command, args) =>
     });
   });
 
-/** `lsof +D`: any process (this one aside) with a file open or its working directory below `dir`. */
-const lsofAlive: RemovalDeps["alive"] = (dir) =>
-  new Promise((resolve) => {
-    execFile("lsof", ["-F", "p", "+D", dir], { cwd: "/", timeout: 120_000 }, (error, stdout) => {
-      const code = (error as { code?: unknown } | null)?.code;
-      // lsof exits 1 with no output when nothing is open; anything else it cannot vouch for
-      if (error !== null && !(code === 1 && stdout.trim() === "")) {
-        resolve(undefined);
-        return;
-      }
-      const pids = stdout
-        .split("\n")
-        .filter((line) => line.startsWith("p"))
-        .map((line) => Number(line.slice(1)))
-        .filter((pid) => pid !== process.pid);
-      resolve(pids.length > 0);
-    });
-  });
+export const HOST_REMOVAL: RemovalDeps = { platform: process.platform, run: runFile };
 
-export const HOST_REMOVAL: RemovalDeps = {
-  platform: process.platform,
-  alive: lsofAlive,
-  run: runFile,
-};
+/** The live mark of a run in `worktreePath`: next to it, never inside it. */
+export const liveMarkerOf = (worktreePath: string): string => `${worktreePath}.live`;
+
+/**
+ * Runs `work` with the worktree marked live; the mark goes only when `work` ends without an error
+ * (its sandbox proved the run over). On an error the mark stays, and no removal touches the tree.
+ */
+export async function withLiveMarker<T>(worktreePath: string, work: () => Promise<T>): Promise<T> {
+  await writeFile(liveMarkerOf(worktreePath), `${String(process.pid)}\n`);
+  const result = await work();
+  await rm(liveMarkerOf(worktreePath), { force: true });
+  return result;
+}
+
+/** Refuses to remove a worktree a run may still be in. */
+export function refuseLive(worktreePath: string): void {
+  if (existsSync(liveMarkerOf(worktreePath))) {
+    throw new Error(
+      `${worktreePath} is not removed: its run was not proven over (${liveMarkerOf(worktreePath)} is there — remove it once no process of that run is left)`,
+    );
+  }
+}
 
 export interface RemoveTreeOptions {
   /** Where the private quarantine is made: by default next to the tree (the same file system). */
   readonly quarantineIn?: string;
+  /** The worktree whose live mark must be gone first. */
+  readonly worktreeOf?: string;
   readonly deps?: RemovalDeps;
 }
 
@@ -127,36 +130,43 @@ const removalProfile = (quarantine: string): string =>
   ].join("");
 
 /**
- * Removes a quarantine and all in it, once no process holds or works in it; on macOS under
- * `sandbox-exec`, writing in the quarantine only. Otherwise it stays, and the error names it.
+ * Removes a quarantine and all in it; on macOS under `sandbox-exec`, writing in the quarantine
+ * only (flags a session set — `uchg`, `uappnd` — cleared first). What cannot be removed stays,
+ * and the error names it.
  */
 export async function deleteQuarantine(
   quarantine: string,
   deps: RemovalDeps = HOST_REMOVAL,
 ): Promise<void> {
   const kept = (why: string): Error =>
-    new Error(`${why}: nothing removed, the quarantine ${quarantine} is kept`);
-  const alive = await deps.alive(quarantine);
-  if (alive === undefined) throw kept("no proof that no process holds it (lsof)");
-  if (alive) throw kept("a process still holds or works in it");
+    new Error(`${why}: not removed, the quarantine ${quarantine} is kept`);
   if (deps.platform === "darwin") {
-    for (const args of [
-      ["/bin/chmod", "-R", "u+rwx", quarantine],
-      ["/bin/rm", "-rf", quarantine],
-    ]) {
+    // the first chmod opens locked directories for chflags (it may stop at a flagged file);
+    // the second, after the flags are gone, must reach everything
+    for (const [strict, ...args] of [
+      [false, "/bin/chmod", "-R", "u+rwx", quarantine],
+      [true, "/usr/bin/chflags", "-R", "nouchg,nouappnd", quarantine],
+      [true, "/bin/chmod", "-R", "u+rwx", quarantine],
+      [true, "/bin/rm", "-rf", quarantine],
+    ] as const) {
       const done = await deps.run("/usr/bin/sandbox-exec", [
         "-p",
         removalProfile(quarantine),
         ...args,
       ]);
-      if (done.exitCode !== 0)
-        throw kept(`${basename(args[0] ?? "")} failed: ${done.stderr.slice(0, 200)}`);
+      if (strict && done.exitCode !== 0) {
+        throw kept(`${basename(args[0])} failed: ${done.stderr.slice(0, 200)}`);
+      }
     }
     if (existsSync(quarantine)) throw kept("it is still there after the removal");
     return;
   }
-  await unlock(quarantine);
-  await rm(quarantine, { recursive: true, force: true });
+  try {
+    await unlock(quarantine);
+    await rm(quarantine, { recursive: true, force: true });
+  } catch (error) {
+    throw kept(error instanceof Error ? error.message : String(error));
+  }
 }
 
 /**
@@ -164,6 +174,7 @@ export async function deleteQuarantine(
  * locked against that), then removed there by `deleteQuarantine`.
  */
 export async function removeTree(root: string, options: RemoveTreeOptions = {}): Promise<void> {
+  if (options.worktreeOf !== undefined) refuseLive(options.worktreeOf);
   if ((await lstat(root).catch(() => undefined)) === undefined) return;
   const quarantine = await makeQuarantine(options.quarantineIn ?? dirname(root));
   try {

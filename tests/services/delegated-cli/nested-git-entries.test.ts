@@ -15,12 +15,14 @@ import {
   BoundaryViolationError,
   FactorySandboxUnavailableError,
   InvalidTargetError,
+  WorktreeGoneError,
 } from "../../../src/errors/factory-errors.js";
 import { runProjectCode } from "../../../src/services/delegated-cli/sandbox/run-sandboxed.js";
 import { checkedWorktree } from "../../../src/services/delegated-cli/sandbox/worktree-root.js";
 import { WorkspaceBoundaryGuard } from "../../../src/services/delegated-cli/workspace-boundary-guard.js";
 import { GitWorktreeService } from "../../../src/services/git/git-worktree.service.js";
 import { removeNestedGitEntries } from "../../../src/services/git/nested-git.js";
+import { liveMarkerOf } from "../../../src/services/git/remove-tree.js";
 import { git, scratchDir, standaloneRepo } from "../../support/git-fixture.js";
 import { RealClock, testSettings } from "../../support/settings.js";
 
@@ -330,7 +332,9 @@ describe("a worktree that changed outside a session, or cannot be read", () => {
   it("a worktree that is gone is a typed refusal, not a crash", async () => {
     const { path, ref, service } = await worktree();
     rmSync(path, { recursive: true, force: true });
-    await expect(service.nestedGitEntries(ref)).rejects.toBeInstanceOf(InvalidTargetError);
+    const gone = await service.nestedGitEntries(ref).catch((caught: unknown) => caught);
+    expect(gone).toBeInstanceOf(WorktreeGoneError);
+    expect(String(gone)).toContain("not recorded");
   });
 });
 
@@ -410,5 +414,69 @@ describe("removing nested .git entries while someone swaps a directory", () => {
     }
     expect(existsSync(join(path, "pkg/.git"))).toBe(false);
     expect(existsSync(join(path, "pkg"))).toBe(true);
+  });
+
+  it("a walk that fails puts the worktree back and names the quarantine", async () => {
+    const { path } = await worktree();
+    mkdirSync(join(path, "pkg/sub"), { recursive: true });
+    const error = (await removeNestedGitEntries(path, {
+      beforeDescent: (dir) => {
+        if (dir.endsWith("/pkg"))
+          throw Object.assign(new Error("too long"), { code: "ENAMETOOLONG" });
+      },
+    }).catch((caught: unknown) => caught)) as Error;
+    expect(error.message).toContain(".sf-removing-");
+    expect(existsSync(join(path, "pkg/sub"))).toBe(true);
+  });
+});
+
+describe("a revert on macOS, where a process that escaped the sandbox may still act", () => {
+  it("discards the worktree instead of running git in it; elsewhere it reverts in place", async () => {
+    const darwin = await worktree();
+    const guard = new WorkspaceBoundaryGuard(darwin.service, darwin.service, POLICY, true);
+    const snapshot = await guard.snapshot(darwin.ref);
+    mkdirSync(join(darwin.path, "junk/deep"), { recursive: true });
+    await guard.revert(snapshot);
+    expect(existsSync(darwin.path)).toBe(false);
+    const linux = await worktree();
+    const inPlace = new WorkspaceBoundaryGuard(linux.service, linux.service, POLICY, false);
+    const kept = await inPlace.snapshot(linux.ref);
+    mkdirSync(join(linux.path, "junk/deep"), { recursive: true });
+    await inPlace.revert(kept);
+    expect(existsSync(join(linux.path, "junk"))).toBe(false);
+    expect(existsSync(linux.path)).toBe(true);
+  });
+});
+
+describe("a worktree a run may still be in", () => {
+  it("is not removed while its live marker is there: kept in place, the marker named", async () => {
+    const repo = standaloneRepo();
+    const service = new GitWorktreeService(testSettings({ worktreeRoot: repo.worktreeRoot }));
+    const handle = await service.addWorktree({
+      repoPath: repo.root,
+      baseBranch: "main",
+      executionId: "exec-live",
+    });
+    writeFileSync(liveMarkerOf(handle.worktreePath), "run");
+    const refused = (await service
+      .removeWorktree({ repoPath: repo.root, executionId: "exec-live" })
+      .catch((caught: unknown) => caught)) as Error;
+    expect(refused.message).toContain(liveMarkerOf(handle.worktreePath));
+    expect(existsSync(handle.worktreePath)).toBe(true);
+    rmSync(liveMarkerOf(handle.worktreePath));
+    await service.removeWorktree({ repoPath: repo.root, executionId: "exec-live" });
+    expect(existsSync(handle.worktreePath)).toBe(false);
+  });
+
+  it("kept quarantines are swept at start, but not one whose run may still be live", async () => {
+    const repo = standaloneRepo();
+    const service = new GitWorktreeService(testSettings({ worktreeRoot: repo.worktreeRoot }));
+    mkdirSync(join(repo.worktreeRoot, ".sf-removing-old/exec-old/src"), { recursive: true });
+    mkdirSync(join(repo.worktreeRoot, ".sf-removing-live/exec-live/src"), { recursive: true });
+    writeFileSync(join(repo.worktreeRoot, "exec-live.live"), "run");
+    const kept = await service.sweepQuarantines();
+    expect(existsSync(join(repo.worktreeRoot, ".sf-removing-old"))).toBe(false);
+    expect(existsSync(join(repo.worktreeRoot, ".sf-removing-live"))).toBe(true);
+    expect(kept.join(" ")).toContain(".sf-removing-live");
   });
 });

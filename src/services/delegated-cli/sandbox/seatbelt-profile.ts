@@ -101,6 +101,8 @@ export function seatbeltProfile(spec: SeatbeltSpec): string {
     `(deny file-write-create (literal ${quoted(spec.worktreePath)}))`,
     // no hard link, not even inside the worktree: one to a file outside it would make a write
     // through the worktree land there (the check after the run refuses a file linked twice too)
+    // no file flags: `chflags uchg` would leave a worktree nobody can clean or remove
+    "(deny file-write-flags)",
     "(deny file-link)",
     "",
   ].join("\n");

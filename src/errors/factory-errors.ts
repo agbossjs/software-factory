@@ -29,6 +29,16 @@ export class InvalidTargetError extends FactoryErrorBase {
   }
 }
 
+/** The execution's worktree is gone: a step that needed it (a retry after its removal) cannot run. */
+export class WorktreeGoneError extends FactoryErrorBase {
+  readonly code = "factory.worktree-gone";
+  constructor(readonly worktreePath: string) {
+    super(
+      `the worktree ${worktreePath} is gone: it was removed after its result was made — if that result was not recorded, the session's work is lost`,
+    );
+  }
+}
+
 /** A path outside what a node may touch. */
 export class PathOutsideJailError extends FactoryErrorBase {
   readonly code = "factory.path-outside-jail";

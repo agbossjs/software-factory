@@ -34,10 +34,19 @@ export interface ModelProxySettings {
   readonly flavor: ModelFlavor;
   /** The session's model, when the factory knows its exact id: any other is refused. */
   readonly model?: string;
+  /** Bytes of bodies held at once across the requests in flight; default MAX_BUFFERED_BYTES. */
+  readonly bufferBudget?: number;
 }
 
+/** The largest body one request may have: a protocol bound (the vendors' own request limit). */
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_IN_FLIGHT = 8;
+/**
+ * The bytes of bodies one proxy holds at once, every request in flight together: what bounds the
+ * proxy's memory (a body is held a few times while it is checked). Past it a request is refused
+ * with 413, and the session can send it again when others are done.
+ */
+const MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
 const IDLE_MS = 5 * 60_000;
 
 /** Request headers passed upstream: content negotiation and the vendor's own protocol headers. */
@@ -207,8 +216,29 @@ function refuse(
 /** How a request goes upstream: `https.request` (a test passes one to a local server). */
 export type SendUpstream = typeof httpsRequest;
 
+/** The bytes one proxy holds across its requests in flight. */
+interface BufferBudget {
+  take(bytes: number): boolean;
+  give(bytes: number): void;
+}
+
+function bufferBudgetOf(limit: number): BufferBudget {
+  const held = { bytes: 0 };
+  return {
+    take: (bytes) => {
+      if (held.bytes + bytes > limit) return false;
+      held.bytes += bytes;
+      return true;
+    },
+    give: (bytes) => {
+      held.bytes -= bytes;
+    },
+  };
+}
+
 function forward(
   logRefusal: Logger,
+  budget: BufferBudget,
   request: IncomingMessage,
   response: ServerResponse,
   settings: ModelProxySettings,
@@ -216,9 +246,12 @@ function forward(
   done: () => void,
 ): void {
   let released = false;
+  let taken = 0;
   const release = (): void => {
     if (released) return;
     released = true;
+    budget.give(taken);
+    taken = 0;
     done();
   };
   response.on("close", release);
@@ -226,13 +259,27 @@ function forward(
   const chunks: Buffer[] = [];
   let size = 0;
   request.on("data", (chunk: Buffer) => {
+    if (size > MAX_BODY_BYTES) return;
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) {
-      if (!response.headersSent)
-        refuse(response, 413, "the request body is too large", request, logRefusal);
+    const tooLarge = size > MAX_BODY_BYTES;
+    if (tooLarge || !budget.take(chunk.length)) {
+      size = MAX_BODY_BYTES + 1;
+      if (!response.headersSent) {
+        refuse(
+          response,
+          413,
+          tooLarge
+            ? "the request body is too large"
+            : "the proxy's budget for bodies in flight is spent: send it again when others are done",
+          request,
+          logRefusal,
+        );
+      }
       request.destroy();
+      release();
       return;
     }
+    taken += chunk.length;
     chunks.push(chunk);
   });
   request.on("error", () => response.destroy());
@@ -314,6 +361,7 @@ export function createModelProxy(
 ): Server {
   let inFlight = 0;
   const logRefusal = refusalLogger();
+  const budget = bufferBudgetOf(settings.bufferBudget ?? MAX_BUFFERED_BYTES);
   const server = createServer(
     { requestTimeout: IDLE_MS, headersTimeout: 30_000 },
     (request, response) => {
@@ -342,7 +390,7 @@ export function createModelProxy(
       }
       inFlight += 1;
       let released = false;
-      forward(logRefusal, request, response, settings, send, () => {
+      forward(logRefusal, budget, request, response, settings, send, () => {
         if (released) return;
         released = true;
         inFlight -= 1;
@@ -363,21 +411,27 @@ if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.
     process.stderr.write(`model-proxy: ${error instanceof Error ? error.message : "?"}\n`);
     process.exit(2);
   }
+  const socket = process.env["MODEL_PROXY_SOCKET"];
   const port = Number(process.env["MODEL_PROXY_PORT"] ?? "3128");
+  const host = process.env["MODEL_PROXY_HOST"] ?? "0.0.0.0";
   // the factory holds this process's stdin: when it is gone, so is the proxy
   if (process.env["MODEL_PROXY_EXIT_ON_STDIN_END"] === "1") {
     process.stdin.on("end", () => process.exit(0));
     process.stdin.on("close", () => process.exit(0));
     process.stdin.resume();
   }
-  createModelProxy(settings).listen(port, "0.0.0.0", () => {
+  const server = createModelProxy(settings);
+  const ready = (): void => {
+    const address = server.address();
     log({
       ready: true,
-      listening: port,
+      listening: typeof address === "object" && address !== null ? address.port : socket,
       upstream: settings.upstream,
       routes: settings.routes,
       // with no exact model id the session's alias is resolved by its CLI: any chat model of the vendor
       model: settings.model ?? "any chat model of the vendor (no exact id to pin)",
     });
-  });
+  };
+  if (socket !== undefined && socket !== "") server.listen(socket, ready);
+  else server.listen(port, host, ready);
 }

@@ -38,6 +38,8 @@ describe("the OS sandbox's rules", () => {
     expect(lines[1]).toBe("(deny default)");
     // no hard link at all, and it is the last word: a write through a link would land outside
     expect(lines.at(-2)).toBe("(deny file-link)");
+    // no file flags (chflags uchg would make the worktree impossible to clean or remove)
+    expect(lines).toContain("(deny file-write-flags)");
     // no network rule at all: "deny default" holds
     expect(lines).toContain('(deny file-read* (subpath "/Users/me"))');
     expect(lines).toContain('(allow file-read* (subpath "/Users/me/w/exec-1"))');

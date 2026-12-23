@@ -134,6 +134,8 @@ export interface ProxyArgs {
   readonly auth: string;
   /** The session's exact model id: the proxy refuses any other. */
   readonly model: string | undefined;
+  /** The container's memory limit (`512m`, `1g`). */
+  readonly memory: string;
 }
 
 /**
@@ -151,7 +153,7 @@ export function proxyRunArgs(spec: ProxyArgs): string[] {
     `--label=${OWNER_LABEL}=${spec.owner}`,
     ...HARDENING,
     "--pids-limit=64",
-    "--memory=256m",
+    `--memory=${spec.memory}`,
     "--cpus=0.5",
     "--user=65534:65534",
     ...spec.scriptPaths.map(

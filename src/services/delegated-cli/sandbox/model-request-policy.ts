@@ -275,6 +275,13 @@ function toolChoiceProblem(choice: Json | undefined): string | undefined {
 const MAX_DEPTH = 64;
 
 /**
+ * How many JSON values a model call may hold: a protocol bound on the object graph a body makes
+ * when it is parsed (11 M empty objects fit in 32 MiB of text and take most of a GB of heap), far
+ * above what a model call carries.
+ */
+const MAX_JSON_VALUES = 1_000_000;
+
+/**
  * Why the JSON text may not be parsed as the vendor would, or `undefined`: a key twice in one object
  * (a parser that keeps the first copy would see another request than the one checked), or nesting
  * deeper than MAX_DEPTH. One pass, no recursion; the text's syntax is JSON.parse's to check.
@@ -282,8 +289,15 @@ const MAX_DEPTH = 64;
 function structureProblem(text: string): string | undefined {
   const keys: (Set<string> | undefined)[] = [];
   let expectKey = false;
+  let values = 1;
   for (let at = 0; at < text.length; at += 1) {
     const char = text[at];
+    if (char === "{" || char === "[" || char === ",") {
+      values += 1;
+      if (values > MAX_JSON_VALUES) {
+        return `a body of more than ${String(MAX_JSON_VALUES)} JSON values`;
+      }
+    }
     if (char === "{" || char === "[") {
       keys.push(char === "{" ? new Set() : undefined);
       if (keys.length > MAX_DEPTH) return `a body nested deeper than ${String(MAX_DEPTH)} levels`;

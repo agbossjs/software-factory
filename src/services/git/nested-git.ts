@@ -1,9 +1,10 @@
 import { lstat, readdir, realpath, rename } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { InvalidTargetError } from "../../errors/factory-errors.js";
+import { InvalidTargetError, WorktreeGoneError } from "../../errors/factory-errors.js";
 import {
   deleteQuarantine,
   makeQuarantine,
+  refuseLive,
   renameUnlocking,
   type RemovalDeps,
 } from "./remove-tree.js";
@@ -29,6 +30,9 @@ export async function nestedGitEntries(worktreePath: string): Promise<readonly N
     try {
       entries = await readdir(join(worktreePath, relativeDir), { withFileTypes: true });
     } catch (error) {
+      if (relativeDir === "" && (error as { code?: unknown }).code === "ENOENT") {
+        throw new WorktreeGoneError(worktreePath);
+      }
       if (relativeDir === "") {
         throw new InvalidTargetError(
           `the worktree ${worktreePath} cannot be read (${String((error as { code?: unknown }).code)}): refused`,
@@ -70,6 +74,7 @@ export async function removeNestedGitEntries(
   worktreePath: string,
   hooks: NestedGitHooks = {},
 ): Promise<void> {
+  refuseLive(worktreePath);
   const real = await realpath(worktreePath);
   const quarantine = await makeQuarantine(dirname(real));
   const held = join(quarantine, basename(real));
@@ -111,7 +116,19 @@ export async function removeNestedGitEntries(
       if (entry.isDirectory()) await walk(path);
     }
   };
-  await walk(held);
+  try {
+    await walk(held);
+  } catch (error) {
+    // the worktree goes back where it was; what was moved out stays in the quarantine
+    const back = await rename(held, real).then(
+      () => "the worktree is back in place",
+      () => "the worktree is still in it",
+    );
+    const reason = error instanceof Error ? error.message : String(error);
+    throw reason.includes(quarantine)
+      ? error
+      : new InvalidTargetError(`${reason}: ${back}; the quarantine ${quarantine} is kept`);
+  }
   await rename(held, real);
   await deleteQuarantine(quarantine, hooks.deps);
 }

@@ -304,6 +304,27 @@ describe("the model proxy as a server", () => {
     });
   });
 
+  it("holds at most its byte budget across the requests in flight, refusing the one past it", async () => {
+    const { seen, send } = await upstream();
+    const port = await listen(createModelProxy({ ...SETTINGS, bufferBudget: 100 }, send));
+    const headers = { "x-api-key": TOKEN, "content-type": "application/json" };
+    // the first request holds 80 bytes and does not end
+    const held = httpRequest({
+      host: "127.0.0.1",
+      port,
+      method: "POST",
+      path: "/v1/messages",
+      headers,
+    });
+    held.write("x".repeat(80));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const second = await call(port, "POST", "/v1/messages", headers, "y".repeat(80));
+    expect(second.status).toBe(413);
+    expect(second.text).toContain("budget");
+    held.destroy();
+    expect(seen).toEqual([]);
+  });
+
   it("takes the run token as a bearer too", async () => {
     const { seen, send } = await upstream();
     const port = await listen(createModelProxy({ ...SETTINGS, auth: "bearer" }, send));
