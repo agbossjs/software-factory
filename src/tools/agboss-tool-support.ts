@@ -2,15 +2,20 @@ import { join } from "node:path";
 import type { FactoryExecutionContext } from "../contexts/factory-execution.context.js";
 import type { AgbossOutputDto } from "../dto/tools/agboss-tool.dto.js";
 import { ForbiddenCliCommandError } from "../errors/factory-errors.js";
-import type { AgbossRun } from "../services/agboss-cli/agboss-cli.ports.js";
+import type { AgbossRun, ProjectDir } from "../services/agboss-cli/agboss-cli.ports.js";
 import type { GitWorktreeReadPort } from "../services/git/git-worktree.ports.js";
 import { worktreeOf } from "./execution-workspace.js";
 
 const OUTPUT_CHARS = 20_000;
 
 /** The directory an `agboss` command runs in: the target inside the execution's worktree. */
-export const agbossCwd = (context: FactoryExecutionContext, git: GitWorktreeReadPort): string =>
-  join(worktreeOf(context, git), context.subPath);
+export const projectDirOf = (
+  context: FactoryExecutionContext,
+  git: GitWorktreeReadPort,
+): ProjectDir => {
+  const worktreePath = worktreeOf(context, git);
+  return { worktreePath, cwd: join(worktreePath, context.subPath) };
+};
 
 /** A model's argument that could name a path outside the target or hide a flag value is refused. */
 function assertSafeArg(arg: string): void {

@@ -1,4 +1,5 @@
 import { Port } from "@agboss/core";
+import type { NestedGitEntry } from "./nested-git.js";
 import type { ChangedPath } from "./porcelain.js";
 
 /** A worktree made for one execution. */
@@ -21,6 +22,10 @@ export abstract class GitWorktreeReadPort {
   abstract metadataDigest(worktreePath: string): Promise<string>;
   /** The files git ignores, each with a signature: `git status` shows none of their changes. */
   abstract ignoredSignature(worktreePath: string): Promise<Readonly<Record<string, string>>>;
+  /** The submodule entries (gitlinks, mode 160000) of the worktree's index. */
+  abstract gitlinks(worktreePath: string): Promise<readonly string[]>;
+  /** Every entry named `.git` below the worktree's root: git shows none of them. */
+  abstract nestedGitEntries(worktreePath: string): Promise<readonly NestedGitEntry[]>;
 }
 
 /** Changing worktrees: each call is safe to repeat (it ends in the same state). */
@@ -44,6 +49,6 @@ export abstract class GitWorktreeWritePort {
   /** The diff of everything changed since `head`, new files included (they are marked intent-to-add in this worktree's index). */
   abstract preparePatch(worktreePath: string, head: string): Promise<string>;
 
-  /** Puts the worktree back to `head`: tracked, untracked and ignored files alike. */
+  /** Puts the worktree back to `head`: tracked, untracked and ignored files, nested repositories and `.git` entries alike. */
   abstract revert(worktreePath: string, head: string): Promise<void>;
 }
