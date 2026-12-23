@@ -59,6 +59,10 @@ export async function runProjectCode(
       env: prepared.launch.env,
       timeoutMs: run.timeoutMs,
       clock,
+      ...(prepared.launch.onSpawn === undefined ? {} : { onSpawn: prepared.launch.onSpawn }),
+      ...(prepared.launch.inheritedFiles === undefined
+        ? {}
+        : { inheritedFiles: prepared.launch.inheritedFiles }),
       ...(run.signal === undefined ? {} : { signal: run.signal }),
     });
   } finally {

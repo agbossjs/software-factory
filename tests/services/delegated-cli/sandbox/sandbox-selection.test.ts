@@ -7,6 +7,7 @@ import {
   IsolationMode,
 } from "../../../../src/config/factory-config.js";
 import { OciContainerSandbox } from "../../../../src/services/delegated-cli/sandbox/oci-container-sandbox.js";
+import { OsNativeSandbox } from "../../../../src/services/delegated-cli/sandbox/os-native-sandbox.js";
 import { FactorySandboxUnavailableError } from "../../../../src/errors/factory-errors.js";
 import {
   HostPostCheckSandbox,
@@ -64,16 +65,21 @@ describe("the sandbox of a mode is that mode's, or none", () => {
     ).toBeInstanceOf(OciContainerSandbox);
   });
 
-  it.each([IsolationMode.Container, IsolationMode.OsSandbox])(
-    "%s without a backend fails closed, never another mode",
-    (mode) => {
-      expect(() => sandboxFor({ isolation: mode }, DEPS)).toThrow(FactorySandboxUnavailableError);
-    },
-  );
+  it("os-sandbox is the OS's own sandbox backend", () => {
+    expect(sandboxFor({ isolation: IsolationMode.OsSandbox }, DEPS)).toBeInstanceOf(
+      OsNativeSandbox,
+    );
+  });
+
+  it("container without its settings fails closed, never another mode", () => {
+    expect(() => sandboxFor({ isolation: IsolationMode.Container }, DEPS)).toThrow(
+      FactorySandboxUnavailableError,
+    );
+  });
 });
 
 describe("the runner refuses a session whose isolation cannot be had", () => {
-  it.each([IsolationMode.Container, IsolationMode.OsSandbox])(
+  it.each([IsolationMode.Container])(
     "%s: the CLI never starts and the worktree is untouched",
     async (isolation) => {
       const harness = await cageHarness(
@@ -126,7 +132,7 @@ describe("the target's own code runs in the profile's sandbox, never on the host
     };
   };
 
-  it.each([IsolationMode.Container, IsolationMode.OsSandbox])(
+  it.each([IsolationMode.Container])(
     "%s unavailable: agboss check and npm test refuse, and nothing runs",
     async (isolation) => {
       const repo = standaloneRepo();

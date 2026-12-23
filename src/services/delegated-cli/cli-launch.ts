@@ -8,6 +8,10 @@ export interface CliLaunch {
   readonly stdin: string;
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
+  /** Files opened read-only and handed to the process as fd 3, 4, … (a sandbox's seccomp program). */
+  readonly inheritedFiles?: readonly string[];
+  /** Told the process's pid as soon as it is spawned (a sandbox that follows the run's processes). */
+  readonly onSpawn?: (pid: number) => void;
 }
 
 export interface LaunchRequest {
