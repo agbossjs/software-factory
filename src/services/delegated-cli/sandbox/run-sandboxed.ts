@@ -1,23 +1,10 @@
-import { lstat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { isAbsolute, relative } from "node:path";
 import type { Clock } from "@agboss/core";
-import { IsolationMode, type FactoryProfile } from "../../../config/factory-config.js";
+import type { FactoryProfile } from "../../../config/factory-config.js";
 import { InvalidTargetError } from "../../../errors/factory-errors.js";
 import { childEnvOf, runBounded, type BoundedRun } from "../../process/run-bounded.js";
+import type { ProjectDir } from "../../agboss-cli/agboss-cli.ports.js";
 import { sandboxFor } from "./sandbox-for.js";
-
-/**
- * The worktree `cwd` stands in: the nearest directory, `cwd` included, that holds a `.git`. The
- * sandbox mounts that directory and nothing above it.
- */
-export async function worktreeRootOf(cwd: string): Promise<string> {
-  for (let dir = cwd; ; dir = dirname(dir)) {
-    if ((await lstat(join(dir, ".git")).catch(() => undefined)) !== undefined) return dir;
-    if (dirname(dir) === dir) {
-      throw new InvalidTargetError(`"${cwd}" is not inside a git worktree`);
-    }
-  }
-}
 
 export interface ProjectRun {
   /** The host's executable (`agboss`, `npm`) and its arguments. */
@@ -25,7 +12,8 @@ export interface ProjectRun {
   readonly args: readonly string[];
   /** The same command, by name, inside a container image. */
   readonly imageCommand: readonly string[];
-  readonly cwd: string;
+  /** The execution's worktree (what a sandbox mounts) and the directory inside it to run in. */
+  readonly dir: ProjectDir;
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
 }
@@ -38,20 +26,22 @@ export interface ProjectRun {
  * had is a `FactorySandboxUnavailableError`, never a host run.
  */
 export async function runProjectCode(
-  profile: Pick<FactoryProfile, "isolation" | "container">,
+  profile: Pick<FactoryProfile, "isolation" | "container" | "osSandbox">,
   run: ProjectRun,
   clock: Clock,
 ): Promise<BoundedRun> {
+  const { worktreePath, cwd } = run.dir;
+  const inside = relative(worktreePath, cwd);
+  if (inside.startsWith("..") || isAbsolute(inside)) {
+    throw new InvalidTargetError(`"${cwd}" is not inside the worktree ${worktreePath}`);
+  }
   const sandbox = sandboxFor(profile, { clock, source: process.env });
   await sandbox.ensureAvailable();
+  // the worktree comes from the execution, never from what is on disk: a .git a session planted
+  // further down must not decide what a sandbox mounts
   const prepared = await sandbox.prepare(
-    { command: run.command, args: run.args, stdin: "", cwd: run.cwd, env: childEnvOf(process.env) },
-    {
-      // on the host nothing is mounted: the target need not even be a worktree
-      worktreePath:
-        profile.isolation === IsolationMode.HostPostCheck ? run.cwd : await worktreeRootOf(run.cwd),
-      imageCommand: run.imageCommand,
-    },
+    { command: run.command, args: run.args, stdin: "", cwd, env: childEnvOf(process.env) },
+    { worktreePath, imageCommand: run.imageCommand },
   );
   try {
     return await runBounded(prepared.launch.command, prepared.launch.args, {

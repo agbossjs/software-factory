@@ -10,10 +10,11 @@ concurrency: serial-per-repo
 # local development only). A mode this machine cannot provide stops the factory; it never falls back.
 isolation: container
 # The image each session (and each run of the target's code: agboss check, npm test) runs in; it
-# must hold the CLI under its own name. Build it from docker/cli-sandbox. egress: proxy sends a
-# session's traffic through an allowlisting proxy to the vendor's model API only (docker >= 28.0:
-# the session's network is internal, with no address of the host on it; another engine refuses
-# to start with it). egress: none cuts the network; allowHosts adds hosts to the allowlist.
+# must hold the CLI under its own name. Build it from docker/cli-sandbox. egress: proxy points the
+# CLI at a model proxy in a container of its own, which holds the vendor's credential (the session
+# gets a per-run token, never the key) and serves the model endpoints only; the session's network
+# is internal, with no address of the host on it (docker >= 28.0; another engine refuses to start
+# with it). egress: none cuts the network.
 container: { image: "software-factory-cli:local", egress: proxy }
 roles:
   planner:

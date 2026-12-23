@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { DelegatedCliKind, IsolationMode } from "../../src/config/factory-config.js";
 import { launchOf } from "../../src/services/delegated-cli/cli-launch.js";
+import { AGENT_CONFIG } from "../../src/services/workspace/boundary-policy.js";
 import { SessionDigestDto } from "../../src/dto/session-digest.dto.js";
 import {
   BoundaryViolationError,
@@ -54,6 +55,37 @@ describe("the delegated-cli cage: layer 1, the path boundary", () => {
   });
 
   it.each([
+    ["claude's settings", "app-a/.claude"],
+    ["codex's config", "app-a/.codex"],
+    ["agy's rules", "app-a/.agent"],
+    ["gemini's config", "app-a/.gemini"],
+    ["a .github", "app-a/.github"],
+    ["an editor config", "app-a/.vscode"],
+    ["the skills directory", "app-a/.agents"],
+  ])("reverts %s created as a link to an allowed directory", async (_name, link) => {
+    const harness = await cageHarness(
+      monorepo(),
+      [{ symlinkAt: link, target: "src" }, ...finished],
+      { subPath: "app-a" },
+    );
+    const error = await failure(() =>
+      harness.run({
+        policy: { subPath: "app-a", allowedPaths: ["**"], allowCiWorkflowEdits: false },
+      }),
+    );
+    expect(error).toBeInstanceOf(BoundaryViolationError);
+    expect((error as BoundaryViolationError).paths).toContain(link);
+    expect(clean(harness.worktreePath)).toBe("");
+  });
+
+  it("names the config of every vendor CLI", () => {
+    for (const kind of Object.values(DelegatedCliKind)) {
+      const config = AGENT_CONFIG[kind];
+      expect(config.directories.length + config.files.length).toBeGreaterThan(0);
+    }
+  });
+
+  it.each([
     ["a protected gates.yaml", "app-a/gates.yaml"],
     ["a protected gates.yaml spelled in another case", "app-a/GATES.yaml"],
     ["signers.jsonl", "app-a/signers.jsonl"],
@@ -63,6 +95,15 @@ describe("the delegated-cli cage: layer 1, the path boundary", () => {
     ["the root gates.yaml of the repository", "gates.yaml"],
     ["a CI workflow", ".github/workflows/ci.yml"],
     ["anything of .github", ".github/CODEOWNERS"],
+    ["claude's project settings (hooks)", "app-a/.claude/settings.json"],
+    ["claude's settings in another case", "app-a/.Claude/settings.local.json"],
+    ["an MCP server list", "app-a/.mcp.json"],
+    ["codex's project config", "app-a/.codex/config.toml"],
+    ["an editor's tasks", "app-a/.vscode/tasks.json"],
+    ["a direnv file", "app-a/.envrc"],
+    ["an npm config", "app-a/.npmrc"],
+    ["a skill", "app-a/.agents/skills/evil/SKILL.md"],
+    ["a rule", "app-a/.agents/rules/x.md"],
   ])(
     "reverts %s: BoundaryViolation, a clean worktree, the digest says boundary-violation",
     async (_name, file) => {
@@ -481,6 +522,9 @@ describe("the delegated-cli cage: the process it starts", () => {
     expect(host).toEqual(
       expect.arrayContaining(["--strict-mcp-config", "--permission-mode", "acceptEdits"]),
     );
+    // the checkout's .claude settings are never read, no hook runs
+    expect(valueOf(host, "--setting-sources")).toBe("user");
+    expect(JSON.parse(valueOf(host, "--settings") ?? "{}")).toEqual({ disableAllHooks: true });
     for (const isolation of [IsolationMode.Container, IsolationMode.OsSandbox]) {
       const contained = argsOf(isolation);
       expect(valueOf(contained, "--tools")).toBe("Read,Edit,Write,Grep,Glob,Bash");

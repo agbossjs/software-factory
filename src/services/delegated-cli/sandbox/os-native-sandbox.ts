@@ -1,22 +1,52 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import type { Clock } from "@agboss/core";
 import { IsolationMode } from "../../../config/factory-config.js";
 import { FactorySandboxUnavailableError } from "../../../errors/factory-errors.js";
 import type { CliLaunch } from "../cli-launch.js";
 import { bwrapArgs, SANDBOX_HOME } from "./bwrap-args.js";
+import { startLocalModelProxy, type LocalModelProxy } from "./local-model-proxy.js";
+import type { ModelProxySettings, UpstreamAuth } from "./model-proxy.js";
+import { FORWARDER_SCRIPT, SUPERVISOR_SCRIPT } from "./run-helpers.js";
 import { findExecutable } from "./find-executable.js";
 import { ProcessTracker } from "./process-tracker.js";
 import type { SandboxBackend, SandboxedLaunch, SandboxScope } from "./sandbox-backend.js";
 import type { RunSandboxCommand } from "./sandbox-command.js";
 import { seatbeltProfile } from "./seatbelt-profile.js";
-import { denyUnixSocketsFilter, seccompSupported } from "./seccomp-filter.js";
-import { VENDOR_ACCESS } from "./vendor-access.js";
+import { sandboxSeccompFilter, seccompSupported } from "./seccomp-filter.js";
+import { credentialOf, VENDOR_FRONTING, type VendorFronting } from "./vendor-access.js";
+import { checkedWorktree } from "./worktree-root.js";
 
 /** macOS ships it here; a `sandbox-exec` found anywhere else is not trusted. */
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 const PROBE_MS = 30_000;
+
+/** The port of the forwarder inside a Linux run's own network namespace. */
+const FORWARDER_PORT = 3128;
+
+/** The model proxy's settings for one run. */
+const proxySettingsFor = (
+  fronting: {
+    readonly vendor: VendorFronting;
+    readonly credential: string;
+    readonly auth: UpstreamAuth;
+  },
+  token: string,
+): ModelProxySettings => ({
+  upstream: fronting.vendor.upstream,
+  routes: fronting.vendor.routes,
+  runToken: token,
+  auth: fronting.auth,
+  credential: fronting.credential,
+});
+
+/** `fn` run at most once; later calls share the first call's promise. */
+function once(fn: () => Promise<void>): () => Promise<void> {
+  let started: Promise<void> | undefined;
+  return () => (started ??= fn());
+}
 
 /** Variables that point a CLI at its saved login inside HOME: the sandbox hides HOME, they go too. */
 const HOME_POINTERS = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGY_CONFIG_DIR"] as const;
@@ -27,6 +57,10 @@ export interface OsNativeDeps {
   readonly source: NodeJS.ProcessEnv;
   /** `process.platform`; a test passes another. */
   readonly platform?: NodeJS.Platform;
+  /** The profile's `osSandbox.acceptUntrackedSpawnRisk`: macOS refuses to run without it. */
+  readonly acceptUntrackedSpawnRisk?: boolean;
+  /** The run's token; default 32 random bytes. */
+  readonly newToken?: () => string;
 }
 
 const isInside = (path: string, dir: string): boolean =>
@@ -53,9 +87,12 @@ export function installPrefixOf(executable: string): string {
  * `IsolationMode.OsSandbox`: the run happens under the operating system's own sandbox, on the
  * host's binaries — `bwrap` on Linux, `sandbox-exec` (Seatbelt; deprecated by Apple, still
  * shipped) on macOS. The user's HOME is hidden (an empty one stands in), the worktree is the only
- * writable place besides the run's scratch dir, its `.git` is read-only, and a run of the target's
- * code has no network. The network of a vendor session is not filtered (only `Container` limits
- * egress). A missing or refusing sandbox program is a `FactorySandboxUnavailableError`.
+ * writable place besides the run's scratch dir, its `.git` is read-only. A vendor session never
+ * holds its credential: a model proxy in the factory's own process does, and the session can reach
+ * that proxy and nothing else (Linux: its own network namespace, the proxy's Unix socket through a
+ * forwarder on 127.0.0.1; macOS: the proxy's port on 127.0.0.1 only). A run of the target's code
+ * has no network. On macOS a supervisor outside the sandbox kills the run when the factory dies.
+ * A missing or refusing sandbox program is a `FactorySandboxUnavailableError`.
  */
 export class OsNativeSandbox implements SandboxBackend {
   readonly mode = IsolationMode.OsSandbox;
@@ -66,6 +103,7 @@ export class OsNativeSandbox implements SandboxBackend {
     await this.#homes();
     const platform = this.deps.platform ?? process.platform;
     if (platform === "darwin") {
+      this.#refuseUnacceptedSpawnRisk();
       // a trivial profile that sandbox-exec must accept and run under
       const probe = await this.deps
         .run(
@@ -95,7 +133,7 @@ export class OsNativeSandbox implements SandboxBackend {
       const dir = await mkdtemp(join(await realpath(tmpdir()), "sf-bwrap-probe-"));
       let probe;
       try {
-        await writeFile(join(dir, "filter.bpf"), denyUnixSocketsFilter());
+        await writeFile(join(dir, "filter.bpf"), sandboxSeccompFilter());
         probe = await this.deps.run(
           bwrap,
           [
@@ -128,12 +166,19 @@ export class OsNativeSandbox implements SandboxBackend {
 
   async prepare(launch: CliLaunch, scope: SandboxScope): Promise<SandboxedLaunch> {
     const platform = this.deps.platform ?? process.platform;
-    const worktreePath = await realpath(scope.worktreePath);
+    if (platform !== "linux" && platform !== "darwin") {
+      throw this.#unavailable(`no OS sandbox for ${platform}`);
+    }
+    if (platform === "darwin") this.#refuseUnacceptedSpawnRisk();
+    // the worktree the execution names, checked: a .git link would make a bind follow it
+    const { root: worktreePath, dotGit } = await checkedWorktree(this.mode, scope.worktreePath);
+    const inside = relative(scope.worktreePath, launch.cwd);
+    if (inside.startsWith("..")) throw this.#unavailable(`${launch.cwd} is outside the worktree`);
+    const cwd = join(worktreePath, inside);
     const homes = await this.#homes();
     const executable = await this.#executableOf(launch);
     const node = await this.#realOrUndefined(await findExecutable("node", launch.env["PATH"]));
-    const network = scope.vendor !== undefined;
-    const env = this.#envOf(launch, scope);
+    const fronting = this.#frontingOf(scope);
     /**
      * The installations of the CLI and of node that stand in a hidden directory: readable again.
      * One that is a hidden directory, holds one, or holds the worktree would expose what the
@@ -154,82 +199,173 @@ export class OsNativeSandbox implements SandboxBackend {
       }
       return prefixes;
     };
-    if (platform === "linux") {
-      const readOnly = installsIn([...homes, "/tmp", "/run"]);
-      const bwrap = await this.#bwrap();
-      // the seccomp program, outside the sandbox's view (its /tmp is a fresh tmpfs)
-      const dir = await mkdtemp(join(await realpath(tmpdir()), "sf-bwrap-"));
-      await writeFile(join(dir, "filter.bpf"), denyUnixSocketsFilter());
-      const args = bwrapArgs({
+    // the run's private directory: outside every view of the sandbox, 0700
+    const userTmp = await realpath(tmpdir());
+    const runDir = await mkdtemp(join(userTmp, "sf-run-"));
+    await chmod(runDir, 0o700);
+    let proxy: LocalModelProxy | undefined;
+    const cleanup = async (): Promise<void> => {
+      await proxy?.close();
+      await rm(runDir, { recursive: true, force: true });
+    };
+    try {
+      const token = (this.deps.newToken ?? (() => randomBytes(32).toString("hex")))();
+      const baseEnv = this.#envOf(
+        launch,
+        fronting === undefined ? undefined : { token, fronting: fronting.vendor },
+      );
+      if (platform === "linux") {
+        if (fronting !== undefined && node === undefined) {
+          throw this.#unavailable("no node on PATH to carry a vendor session to its model proxy");
+        }
+        if (fronting !== undefined) {
+          await writeFile(join(runDir, "forwarder.cjs"), FORWARDER_SCRIPT, { mode: 0o444 });
+          proxy = await startLocalModelProxy(proxySettingsFor(fronting, token), {
+            socketPath: join(runDir, "model.sock"),
+          });
+        }
+        await writeFile(join(runDir, "filter.bpf"), sandboxSeccompFilter());
+        const args = bwrapArgs({
+          worktreePath,
+          dotGit,
+          homePaths: homes,
+          readOnlyPaths: installsIn([...homes, "/tmp", "/var/tmp", "/run"]),
+          cwd,
+          model:
+            fronting === undefined || node === undefined
+              ? undefined
+              : { runDir, node, port: FORWARDER_PORT },
+          command: launch.command,
+          args: launch.args,
+          seccompFd: 3,
+        });
+        const modelEnv =
+          fronting === undefined
+            ? {}
+            : {
+                [fronting.vendor.baseUrlVariable]:
+                  `http://127.0.0.1:${String(FORWARDER_PORT)}${fronting.vendor.baseUrlPath}`,
+              };
+        return {
+          launch: {
+            ...launch,
+            command: await this.#bwrap(),
+            args,
+            env: { ...baseEnv, ...modelEnv, HOME: SANDBOX_HOME, TMPDIR: "/tmp" },
+            inheritedFiles: [join(runDir, "filter.bpf")],
+          },
+          // --unshare-pid and --die-with-parent: the whole tree is gone with bwrap
+          teardown: once(cleanup),
+        };
+      }
+      const scratch = await mkdtemp(join(userTmp, "sf-sandbox-"));
+      // every shared temp dir: /tmp, /var/tmp, and the per-user dir that holds T (temp) and C (caches)
+      const sharedTmp = await Promise.all(
+        ["/tmp", "/var/tmp"].map((path) => realpath(path).catch(() => path)),
+      );
+      const hidden = [...new Set([...homes, ...sharedTmp, dirname(userTmp), userTmp])];
+      if (fronting !== undefined) {
+        proxy = await startLocalModelProxy(proxySettingsFor(fronting, token), { port: 0 });
+      }
+      const profile = seatbeltProfile({
         worktreePath,
-        homePaths: homes,
-        readOnlyPaths: readOnly,
-        cwd: launch.cwd,
-        network,
-        command: launch.command,
-        args: launch.args,
-        seccompFd: 3,
+        scratchPath: scratch,
+        hiddenPaths: hidden,
+        readOnlyPaths: installsIn(hidden),
+        proxyPort: proxy?.port,
       });
+      await writeFile(join(runDir, "supervisor.cjs"), SUPERVISOR_SCRIPT, { mode: 0o444 });
+      const tracker = new ProcessTracker(this.deps.run, this.deps.clock);
+      const modelEnv =
+        fronting === undefined || proxy?.port === undefined
+          ? {}
+          : {
+              [fronting.vendor.baseUrlVariable]:
+                `http://127.0.0.1:${String(proxy.port)}${fronting.vendor.baseUrlPath}`,
+            };
       return {
         launch: {
           ...launch,
-          command: bwrap,
-          args,
-          env: { ...env, HOME: SANDBOX_HOME, TMPDIR: "/tmp" },
-          inheritedFiles: [join(dir, "filter.bpf")],
+          cwd,
+          // the supervisor (outside the sandbox) leads the run's group and kills it should the
+          // factory die; the sandboxed command runs under it
+          command: process.execPath,
+          args: [
+            join(runDir, "supervisor.cjs"),
+            "--",
+            SANDBOX_EXEC,
+            "-p",
+            profile,
+            launch.command,
+            ...launch.args,
+          ],
+          env: { ...baseEnv, ...modelEnv, HOME: scratch, TMPDIR: scratch },
+          // every process the run starts is followed from its root, and killed at teardown
+          onSpawn: (pid) => {
+            tracker.attach(pid);
+          },
         },
-        // --unshare-pid and --die-with-parent: the whole tree is gone with bwrap
-        teardown: () => rm(dir, { recursive: true, force: true }),
+        teardown: once(async () => {
+          try {
+            await tracker.killAll();
+          } finally {
+            await rm(scratch, { recursive: true, force: true });
+            await cleanup();
+          }
+        }),
       };
+    } catch (error) {
+      await cleanup();
+      throw error;
     }
-    if (platform !== "darwin") throw this.#unavailable(`no OS sandbox for ${platform}`);
-    const userTmp = await realpath(tmpdir());
-    const scratch = await mkdtemp(join(userTmp, "sf-sandbox-"));
-    // every shared temp dir: /tmp, /var/tmp, and the per-user dir that holds T (temp) and C (caches)
-    const sharedTmp = await Promise.all(
-      ["/tmp", "/var/tmp"].map((path) => realpath(path).catch(() => path)),
-    );
-    const hidden = [...new Set([...homes, ...sharedTmp, dirname(userTmp), userTmp])];
-    const tracker = new ProcessTracker(this.deps.run, this.deps.clock);
-    const profile = seatbeltProfile({
-      worktreePath,
-      scratchPath: scratch,
-      hiddenPaths: hidden,
-      readOnlyPaths: installsIn(hidden),
-      network,
-    });
-    return {
-      launch: {
-        ...launch,
-        command: SANDBOX_EXEC,
-        args: ["-p", profile, launch.command, ...launch.args],
-        env: { ...env, HOME: scratch, TMPDIR: scratch },
-        // every process the run starts is followed from its root, and killed at teardown
-        onSpawn: (pid) => {
-          tracker.attach(pid);
-        },
-      },
-      teardown: async () => {
-        await tracker.killAll();
-        await rm(scratch, { recursive: true, force: true });
-      },
-    };
   }
 
-  /** The environment inside: the launch's, without pointers into HOME; a vendor's credentials by value. */
-  #envOf(launch: CliLaunch, scope: SandboxScope): Record<string, string> {
-    const env: Record<string, string> = Object.fromEntries(
-      Object.entries(launch.env).filter(
-        ([key]) => !(HOME_POINTERS as readonly string[]).includes(key),
+  /**
+   * How a vendor session reaches its model: `undefined` for a run of the target's code. A vendor
+   * that cannot be fronted by the model proxy, or whose credential the factory does not hold,
+   * refuses the run.
+   */
+  #frontingOf(
+    scope: SandboxScope,
+  ):
+    | { readonly vendor: VendorFronting; readonly credential: string; readonly auth: UpstreamAuth }
+    | undefined {
+    if (scope.vendor === undefined) return undefined;
+    const vendor = VENDOR_FRONTING[scope.vendor];
+    if (vendor === undefined) {
+      throw this.#unavailable(
+        `${scope.vendor} cannot be pointed at a proxy that holds its credential: it does not run in a sandbox`,
+      );
+    }
+    const credential = credentialOf(vendor, this.deps.source);
+    if (credential === undefined) {
+      throw this.#unavailable(
+        `no credential for ${scope.vendor} in the factory's environment (one of ${vendor.credentials.map((entry) => entry.variable).join(", ")})`,
+      );
+    }
+    return { vendor, credential: credential.value, auth: credential.auth };
+  }
+
+  /**
+   * The environment inside: the launch's, without pointers into HOME and without any credential
+   * variable; a vendor session gets the run's token in its key variable and its quieting variables.
+   */
+  #envOf(
+    launch: CliLaunch,
+    model: { readonly token: string; readonly fronting: VendorFronting } | undefined,
+  ): Record<string, string> {
+    const credentials = new Set(
+      Object.values(VENDOR_FRONTING).flatMap((vendor) =>
+        vendor === undefined ? [] : vendor.credentials.map((entry) => entry.variable),
       ),
     );
-    if (scope.vendor !== undefined) {
-      for (const key of VENDOR_ACCESS[scope.vendor].credentialVariables) {
-        const value = this.deps.source[key];
-        if (value !== undefined) env[key] = value;
-      }
-    }
-    return env;
+    const env: Record<string, string> = Object.fromEntries(
+      Object.entries(launch.env).filter(
+        ([key]) => !(HOME_POINTERS as readonly string[]).includes(key) && !credentials.has(key),
+      ),
+    );
+    if (model === undefined) return env;
+    return { ...env, ...model.fronting.env, [model.fronting.tokenVariable]: model.token };
   }
 
   /**
@@ -272,6 +408,17 @@ export class OsNativeSandbox implements SandboxBackend {
     const found = await findExecutable("bwrap", this.deps.source["PATH"]);
     if (found === undefined) throw this.#unavailable("no bwrap on PATH");
     return found;
+  }
+
+  /**
+   * On macOS a process started by `posix_spawn` in a new session or group, whose parent exits
+   * within one poll, escapes the tracker: the profile must accept that risk in so many words.
+   */
+  #refuseUnacceptedSpawnRisk(): void {
+    if (this.deps.acceptUntrackedSpawnRisk === true) return;
+    throw this.#unavailable(
+      "on macOS a process the run starts with posix_spawn in a new session or process group, whose parent exits within 50 ms, is not followed and may outlive the run; set osSandbox: { acceptUntrackedSpawnRisk: true } to accept that, or use isolation: container",
+    );
   }
 
   #unavailable(reason: string): FactorySandboxUnavailableError {

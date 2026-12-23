@@ -106,17 +106,18 @@ export class ProcessTracker {
   }
 
   #absorb(rows: readonly ProcessRow[]): void {
-    // the root's own row replaces its placeholder once seen: its start time guards it from then on
+    // first everything that hangs off what is known (the root's placeholder included) ...
+    for (const row of descendantsIn(rows, this.#known)) this.#known.set(key(row), row);
+    // ... then the placeholder goes: seen, the root's own row (its start time guards it from now
+    // on) stands in for it; not seen, the root is gone and its pid may go to another process —
+    // nothing unrelated may be adopted through it
     for (const [placeholder, root] of [...this.#known].filter(([name]) =>
       name.startsWith("root:"),
     )) {
+      this.#known.delete(placeholder);
       const row = rows.find((candidate) => candidate.pid === root.pid);
-      if (row !== undefined) {
-        this.#known.delete(placeholder);
-        this.#known.set(key(row), row);
-      }
+      if (row !== undefined) this.#known.set(key(row), row);
     }
-    for (const row of descendantsIn(rows, this.#known)) this.#known.set(key(row), row);
   }
 
   async #poll(): Promise<void> {

@@ -1,12 +1,10 @@
 /**
- * A classic-BPF seccomp program for `bwrap --seccomp`: `socket(AF_UNIX, …)` fails with `EACCES`,
- * everything else is allowed. With the host's network namespace shared (a vendor session must
- * reach its model API), the abstract Unix socket namespace is shared too — the session bus, an
- * X server, an agent socket bound there would be reachable; filesystem Unix sockets are already
- * hidden. No Unix socket can be created (nor an io_uring, which could create one), so none can be
- * connected. `socketpair` (the CLI's own
- * child pipes) stays allowed: it reaches nothing outside. A syscall of another architecture
- * (or the x32 ABI) kills the process: the filter cannot vouch for it.
+ * A classic-BPF seccomp program for `bwrap --seccomp`: no io_uring (it could do what the filter
+ * forbids without the syscalls it checks), no kernel keyring (`keyctl`, `add_key`,
+ * `request_key`: Kerberos caches and other secrets live there), everything else allowed. Every
+ * run has its own network namespace, so the host's abstract Unix sockets are out of reach. A
+ * syscall of another architecture (or the x32 ABI) kills the process: the filter cannot vouch for
+ * it.
  */
 
 /** `struct sock_filter` instructions, assembled with labels. */
@@ -25,25 +23,25 @@ const SECCOMP_RET_KILL_PROCESS = 0x80000000;
 const SECCOMP_RET_ERRNO = 0x00050000;
 const SECCOMP_RET_ALLOW = 0x7fff0000;
 const EACCES = 13;
-const AF_UNIX = 1;
+const EPERM = 1;
 const X32_SYSCALL_BIT = 0x40000000;
 
-/** `struct seccomp_data`: nr at 0, arch at 4, args from 16 (the low half of arg0, little-endian). */
+/** `struct seccomp_data`: nr at 0, arch at 4. */
 const NR = 0;
 const ARCH = 4;
-const ARG0_LOW = 16;
 
-/** The architectures the filter knows: the audit arch and the `socket` syscall number. */
-const ARCHES: Readonly<
-  Partial<
-    Record<
-      NodeJS.Architecture,
-      { audit: number; socket: number; ioUringSetup: number; x32: boolean }
-    >
-  >
-> = {
-  x64: { audit: 0xc000003e, socket: 41, ioUringSetup: 425, x32: true },
-  arm64: { audit: 0xc00000b7, socket: 198, ioUringSetup: 425, x32: false },
+interface ArchSyscalls {
+  readonly audit: number;
+  readonly ioUringSetup: number;
+  /** add_key, request_key, keyctl */
+  readonly keyring: readonly [number, number, number];
+  readonly x32: boolean;
+}
+
+/** The architectures the filter knows: the audit arch and the syscall numbers it refuses. */
+const ARCHES: Readonly<Partial<Record<NodeJS.Architecture, ArchSyscalls>>> = {
+  x64: { audit: 0xc000003e, ioUringSetup: 425, keyring: [248, 249, 250], x32: true },
+  arm64: { audit: 0xc00000b7, ioUringSetup: 425, keyring: [217, 218, 219], x32: false },
 };
 
 /** Whether this machine's architecture has a filter. */
@@ -51,7 +49,7 @@ export const seccompSupported = (arch: NodeJS.Architecture = process.arch): bool
   ARCHES[arch] !== undefined;
 
 /** The program's bytes (little-endian `struct sock_filter` array) for `arch`. */
-export function denyUnixSocketsFilter(arch: NodeJS.Architecture = process.arch): Buffer {
+export function sandboxSeccompFilter(arch: NodeJS.Architecture = process.arch): Buffer {
   const known = ARCHES[arch];
   if (known === undefined) throw new Error(`no seccomp filter for the architecture ${arch}`);
   const all: Instruction[] = [
@@ -59,12 +57,12 @@ export function denyUnixSocketsFilter(arch: NodeJS.Architecture = process.arch):
     { op: "jeq", k: known.audit, yes: "nr", no: "kill" },
     { op: "ld", offset: NR, label: "nr" },
     ...(known.x32 ? [{ op: "jge" as const, k: X32_SYSCALL_BIT, yes: "kill", no: "uring" }] : []),
-    // io_uring can open a socket without the socket syscall (IORING_OP_SOCKET): no io_uring at all
-    { op: "jeq", k: known.ioUringSetup, yes: "deny", no: "socket", label: "uring" },
-    { op: "jeq", k: known.socket, yes: "family", no: "allow", label: "socket" },
-    { op: "ld", offset: ARG0_LOW, label: "family" },
-    { op: "jeq", k: AF_UNIX, yes: "deny", no: "allow" },
+    { op: "jeq", k: known.ioUringSetup, yes: "deny", no: "add_key", label: "uring" },
+    { op: "jeq", k: known.keyring[0], yes: "keyring", no: "request_key", label: "add_key" },
+    { op: "jeq", k: known.keyring[1], yes: "keyring", no: "keyctl", label: "request_key" },
+    { op: "jeq", k: known.keyring[2], yes: "keyring", no: "allow", label: "keyctl" },
     { op: "ret", k: SECCOMP_RET_ERRNO | EACCES, label: "deny" },
+    { op: "ret", k: SECCOMP_RET_ERRNO | EPERM, label: "keyring" },
     { op: "ret", k: SECCOMP_RET_ALLOW, label: "allow" },
     { op: "ret", k: SECCOMP_RET_KILL_PROCESS, label: "kill" },
   ];

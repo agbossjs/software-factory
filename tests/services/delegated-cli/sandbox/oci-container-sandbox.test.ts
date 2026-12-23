@@ -1,4 +1,5 @@
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -12,6 +13,7 @@ import {
   FactorySandboxUnavailableError,
 } from "../../../../src/errors/factory-errors.js";
 import {
+  OWNER_LABEL,
   proxyRunArgs,
   sessionNamesOf,
   workerRunArgs,
@@ -23,6 +25,7 @@ import {
 import type {
   RunSandboxCommand,
   SandboxCommandResult,
+  StartSandboxProcess,
 } from "../../../../src/services/delegated-cli/sandbox/sandbox-command.js";
 import { scratchDir } from "../../../support/git-fixture.js";
 import { RealClock } from "../../../support/settings.js";
@@ -30,10 +33,11 @@ import { RealClock } from "../../../support/settings.js";
 const SETTINGS: ContainerSettings = {
   image: "factory-cli:test",
   egress: ContainerEgress.Proxy,
-  allowHosts: ["extra.example.com"],
-  allowPrivateAddresses: false,
   proxyImage: DEFAULT_PROXY_IMAGE,
 };
+const TOKEN = "f".repeat(64);
+const CLI_ID = `sha256:${"a".repeat(64)}`;
+const PROXY_ID = `sha256:${"b".repeat(64)}`;
 
 const ok = (stdout = ""): SandboxCommandResult => ({
   exitCode: 0,
@@ -74,11 +78,24 @@ function fakeRunner(answer: (args: readonly string[]) => SandboxCommandResult = 
     const answered = answer(args);
     if (answered !== DEFAULT) return Promise.resolve(answered);
     if (args[0] === "version") return Promise.resolve(ok("28.1.1\n"));
-    if (args[0] === "logs") return Promise.resolve(ok('{"ready":true,"listening":3128}\n'));
+    if (args[0] === "image") {
+      return Promise.resolve(ok(`${args.at(-1) === DEFAULT_PROXY_IMAGE ? PROXY_ID : CLI_ID}\n`));
+    }
     if (args[0] === "inspect") return Promise.resolve(ok("172.30.0.2\n"));
     return Promise.resolve(ok());
   };
-  return { calls, run };
+  const started: Call[] = [];
+  let stops = 0;
+  const start: StartSandboxProcess = (command, args, env) => {
+    started.push({ command, args, env });
+    return {
+      firstLine: Promise.resolve('{"ready":true,"listening":3128}'),
+      stop: () => {
+        stops += 1;
+      },
+    };
+  };
+  return { calls, run, start, started, stops: () => stops };
 }
 
 function worktree(): string {
@@ -97,198 +114,156 @@ const LAUNCH = (cwd: string) => ({
 });
 
 const sandbox = (
-  run: RunSandboxCommand,
+  fake: ReturnType<typeof fakeRunner>,
   source: NodeJS.ProcessEnv,
   settings: ContainerSettings = SETTINGS,
 ): OciContainerSandbox =>
-  new OciContainerSandbox(settings, { run, clock: new RealClock(), source, newId: () => "s1" });
+  new OciContainerSandbox(settings, {
+    run: fake.run,
+    start: fake.start,
+    clock: new RealClock(),
+    source,
+    newId: () => "s1",
+    newToken: () => TOKEN,
+    owner: "host:1",
+  });
+
+const claude = (wt: string) => ({
+  worktreePath: wt,
+  vendor: DelegatedCliKind.Claude,
+  imageCommand: ["claude"],
+});
 
 describe("the session container's command line", () => {
   const names = sessionNamesOf("s1");
   const base = {
     names,
-    image: "factory-cli:test",
+    owner: "host:1",
+    image: CLI_ID,
     imageCommand: ["claude"],
     args: ["-p"],
     worktreePath: "/w/exec-1",
+    dotGit: "/w/exec-1/.git",
     cwd: "/w/exec-1/app",
-    passedVariables: ["ANTHROPIC_API_KEY"],
     user: { uid: 501, gid: 20 },
   };
+  const model = {
+    proxyAddress: "172.30.0.2",
+    baseUrlVariable: "ANTHROPIC_BASE_URL",
+    baseUrlPath: "",
+    tokenVariable: "ANTHROPIC_API_KEY",
+    env: { DISABLE_TELEMETRY: "1" },
+  };
 
-  it("mounts only the worktree, its .git read-only, drops every privilege, hides HOME", () => {
-    const args = workerRunArgs({ ...base, proxyAddress: "172.30.0.2" });
+  it("mounts only the worktree and its .git read-only, drops every privilege, bounds its resources", () => {
+    const args = workerRunArgs({ ...base, model });
     for (const flag of [
       "--rm",
       "--init",
       "--read-only",
       "--cap-drop=ALL",
       "--security-opt=no-new-privileges",
+      "--pull=never",
       "--pids-limit=256",
-      "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=512m",
+      "--memory=4g",
+      "--cpus=2",
       "--user=501:20",
+      `--label=${OWNER_LABEL}=host:1`,
       "--network=sf-s1-net",
       "--dns=127.0.0.1",
-      "--volume=/w/exec-1:/w/exec-1:rw",
-      "--volume=/w/exec-1/.git:/w/exec-1/.git:ro",
+      "--mount=type=bind,src=/w/exec-1,dst=/w/exec-1",
+      "--mount=type=bind,src=/w/exec-1/.git,dst=/w/exec-1/.git,readonly",
       "--workdir=/w/exec-1/app",
       "--env=HOME=/tmp/home",
-      "--env=HTTPS_PROXY=http://172.30.0.2:3128",
+      "--env=ANTHROPIC_BASE_URL=http://172.30.0.2:3128",
       "--env=ANTHROPIC_API_KEY",
+      "--env=DISABLE_TELEMETRY=1",
     ]) {
       expect(args).toContain(flag);
     }
-    expect(args.filter((arg) => arg.startsWith("--volume="))).toHaveLength(2);
-    expect(args.some((arg) => arg.startsWith("--privileged") || arg.startsWith("--cap-add"))).toBe(
-      false,
-    );
-    // the image and the CLI come after "--": nothing of the CLI's can be read as a runtime option
-    expect(args.slice(args.indexOf("--") + 1)).toEqual(["factory-cli:test", "claude", "-p"]);
+    expect(
+      args.filter((arg) => arg.startsWith("--mount=") || arg.startsWith("--volume")),
+    ).toHaveLength(2);
+    expect(args.some((arg) => /PROXY=|--privileged|--cap-add/u.test(arg))).toBe(false);
+    // the image (by id) and the CLI come after "--": nothing of the CLI's is read as a runtime option
+    expect(args.slice(args.indexOf("--") + 1)).toEqual([CLI_ID, "claude", "-p"]);
   });
 
-  it("with no egress has no network and no proxy", () => {
-    const args = workerRunArgs({ ...base, proxyAddress: undefined });
+  it("with no model access has no network", () => {
+    const args = workerRunArgs({ ...base, model: undefined });
     expect(args).toContain("--network=none");
-    expect(args.some((arg) => arg.includes("PROXY=http"))).toBe(false);
+    expect(args.some((arg) => arg.includes("BASE_URL") || arg.includes("API_KEY"))).toBe(false);
   });
 
-  it("runs the proxy hardened, with the allowlist and nothing private unless asked", () => {
+  it("refuses a path a --mount cannot carry", () => {
+    expect(() =>
+      workerRunArgs({ ...base, worktreePath: "/w/a,dst=/etc", model: undefined }),
+    ).toThrow();
+  });
+
+  it("runs the proxy hardened and attached, the token and the credential by name only", () => {
     const args = proxyRunArgs({
       names,
-      image: DEFAULT_PROXY_IMAGE,
-      scriptPath: "/src/egress-proxy.ts",
-      allowHosts: ["api.anthropic.com", "extra.example.com"],
-      allowPrivate: false,
+      owner: "host:1",
+      image: PROXY_ID,
+      scriptPath: "/src/model-proxy.ts",
+      upstream: "https://api.anthropic.com",
+      routes: ["POST /v1/messages"],
+      auth: "x-api-key",
     });
     expect(args).toEqual(
       expect.arrayContaining([
+        "--interactive",
+        "--rm",
         "--read-only",
         "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
+        "--pull=never",
         "--user=65534:65534",
-        "--volume=/src/egress-proxy.ts:/egress-proxy.ts:ro",
-        "--env=EGRESS_ALLOW_HOSTS=api.anthropic.com,extra.example.com",
-        "--env=EGRESS_ALLOW_PORTS=443",
+        "--mount=type=bind,src=/src/model-proxy.ts,dst=/model-proxy.ts,readonly",
+        "--env=MODEL_PROXY_UPSTREAM=https://api.anthropic.com",
+        "--env=MODEL_PROXY_ROUTES=POST /v1/messages",
+        "--env=MODEL_PROXY_RUN_TOKEN",
+        "--env=MODEL_PROXY_CREDENTIAL",
+        "--env=MODEL_PROXY_EXIT_ON_STDIN_END=1",
       ]),
     );
-    expect(args.some((arg) => arg.startsWith("--env=EGRESS_ALLOW_PRIVATE"))).toBe(false);
+    expect(args).not.toContain("--detach");
   });
 });
 
 describe("OciContainerSandbox fails closed", () => {
-  it("without docker or podman on PATH", async () => {
-    const { run, calls } = fakeRunner();
-    await expect(sandbox(run, { PATH: binWith() }).ensureAvailable()).rejects.toBeInstanceOf(
+  it("without docker or podman on an absolute PATH entry", async () => {
+    const fake = fakeRunner();
+    await expect(sandbox(fake, { PATH: binWith() }).ensureAvailable()).rejects.toBeInstanceOf(
       FactorySandboxUnavailableError,
     );
-    expect(calls).toEqual([]);
-  });
-
-  it("ignores a relative PATH entry (a docker planted in the worktree)", async () => {
-    const { run } = fakeRunner();
-    await expect(sandbox(run, { PATH: "bin:." }).ensureAvailable()).rejects.toBeInstanceOf(
+    await expect(sandbox(fake, { PATH: "bin:." }).ensureAvailable()).rejects.toBeInstanceOf(
       FactorySandboxUnavailableError,
     );
+    expect(fake.calls).toEqual([]);
   });
 
   it("when the engine does not answer, or an image is missing (never pulled)", async () => {
     const bin = binWith("docker");
     const down = fakeRunner((args) => (args[0] === "version" ? failed("Cannot connect") : DEFAULT));
-    await expect(sandbox(down.run, { PATH: bin }).ensureAvailable()).rejects.toThrow(/engine/u);
+    await expect(sandbox(down, { PATH: bin }).ensureAvailable()).rejects.toThrow(/engine/u);
     const noImage = fakeRunner((args) =>
       args[0] === "image" && args.at(-1) === DEFAULT_PROXY_IMAGE
         ? failed("No such image")
         : DEFAULT,
     );
-    await expect(sandbox(noImage.run, { PATH: bin }).ensureAvailable()).rejects.toThrow(
-      /node:24-alpine.*not present/u,
-    );
+    await expect(sandbox(noImage, { PATH: bin }).ensureAvailable()).rejects.toThrow(/not present/u);
     expect(noImage.calls.some((call) => call.args[0] === "pull")).toBe(false);
   });
 
-  it("when the proxy does not start: what was created is removed", async () => {
-    const { run, calls } = fakeRunner((args) =>
-      args[0] === "run" ? failed("port is already allocated") : DEFAULT,
-    );
-    const wt = worktree();
-    await expect(
-      sandbox(run, { PATH: binWith("docker") }).prepare(LAUNCH(join(wt, "app")), {
-        worktreePath: wt,
-        vendor: DelegatedCliKind.Claude,
-        imageCommand: ["claude"],
-      }),
-    ).rejects.toBeInstanceOf(FactorySandboxUnavailableError);
-    expect(calls.map((call) => call.args.slice(0, 2).join(" "))).toEqual([
-      "network create",
-      "run --detach",
-      "rm --force",
-      "rm --force",
-      "network rm",
-      "ps --all",
-      "network ls",
-    ]);
-  });
-
-  it("when the worktree has no .git to mount (the runtime would create one)", async () => {
-    const { run } = fakeRunner();
-    const wt = scratchDir("sf-wt-");
-    await expect(
-      sandbox(run, { PATH: binWith("docker") }).prepare(LAUNCH(wt), {
-        worktreePath: wt,
-        vendor: DelegatedCliKind.Claude,
-        imageCommand: ["claude"],
-      }),
-    ).rejects.toBeInstanceOf(FactorySandboxUnavailableError);
-  });
-
-  it("when a container is still listed after its removal, whatever the removal said", async () => {
-    const { run } = fakeRunner((args) =>
-      args[0] === "ps" ? ok("other\nsf-s1-cli\n") : args[0] === "rm" ? ok() : DEFAULT,
-    );
-    const wt = worktree();
-    const prepared = await sandbox(run, { PATH: binWith("docker") }).prepare(
-      LAUNCH(join(wt, "app")),
-      {
-        worktreePath: wt,
-        vendor: DelegatedCliKind.Claude,
-        imageCommand: ["claude"],
-      },
-    );
-    await expect(prepared.teardown()).rejects.toBeInstanceOf(ContainmentError);
-  });
-
-  it("when the removal cannot be confirmed (the listing fails)", async () => {
-    // a removal that "succeeds" proves nothing: "No such container" for another name, a timeout
-    const { run } = fakeRunner((args) =>
-      args[0] === "network" && args[1] === "ls"
-        ? failed("Cannot connect to the Docker daemon")
-        : args[0] === "rm"
-          ? failed("Error: No such container: something-else")
-          : DEFAULT,
-    );
-    const wt = worktree();
-    const prepared = await sandbox(run, { PATH: binWith("docker") }).prepare(
-      LAUNCH(join(wt, "app")),
-      {
-        worktreePath: wt,
-        vendor: DelegatedCliKind.Claude,
-        imageCommand: ["claude"],
-      },
-    );
-    await expect(prepared.teardown()).rejects.toThrow(/cannot list/u);
-  });
-
-  it("egress through the proxy on podman (no isolated gateway to rely on)", async () => {
-    const { run, calls } = fakeRunner();
-    await expect(sandbox(run, { PATH: binWith("podman") }).ensureAvailable()).rejects.toThrow(
+  it("with the proxy on podman, or docker older than 28.0 (no isolated gateway)", async () => {
+    const fake = fakeRunner();
+    await expect(sandbox(fake, { PATH: binWith("podman") }).ensureAvailable()).rejects.toThrow(
       /podman is not supported for it/u,
     );
-    expect(calls).toEqual([]);
-  });
-
-  it("egress through the proxy on docker older than 28.0 (no isolated gateway)", async () => {
-    const { run } = fakeRunner((args) => (args[0] === "version" ? ok("27.5.1\n") : DEFAULT));
-    await expect(sandbox(run, { PATH: binWith("docker") }).ensureAvailable()).rejects.toThrow(
+    expect(fake.calls).toEqual([]);
+    const old = fakeRunner((args) => (args[0] === "version" ? ok("27.5.1\n") : DEFAULT));
+    await expect(sandbox(old, { PATH: binWith("docker") }).ensureAvailable()).rejects.toThrow(
       /docker >= 28\.0.*27\.5\.1/u,
     );
   });
@@ -296,66 +271,140 @@ describe("OciContainerSandbox fails closed", () => {
   it("reads engine versions strictly", () => {
     expect(versionAtLeast("28.0.0", [28, 0])).toBe(true);
     expect(versionAtLeast("28.1.1-rc.2", [28, 0])).toBe(true);
-    expect(versionAtLeast("29.0.0", [28, 0])).toBe(true);
     expect(versionAtLeast("27.99.0", [28, 0])).toBe(false);
-    expect(versionAtLeast("", [28, 0])).toBe(false);
     expect(versionAtLeast("dev", [28, 0])).toBe(false);
+  });
+
+  it("when the worktree's .git is a link (a mount would follow it to any host path), or missing", async () => {
+    const fake = fakeRunner();
+    const linked = scratchDir("sf-wt-");
+    symlinkSync(scratchDir("sf-home-"), join(linked, ".git"));
+    await expect(
+      sandbox(fake, { PATH: binWith("docker"), ANTHROPIC_API_KEY: "k" }).prepare(
+        LAUNCH(linked),
+        claude(linked),
+      ),
+    ).rejects.toThrow(/not a plain file or directory/u);
+    const bare = scratchDir("sf-wt-");
+    await expect(
+      sandbox(fake, { PATH: binWith("docker"), ANTHROPIC_API_KEY: "k" }).prepare(
+        LAUNCH(bare),
+        claude(bare),
+      ),
+    ).rejects.toThrow(/no \.git/u);
+    expect(fake.started).toEqual([]);
+  });
+
+  it("for a vendor that cannot be fronted, or with no credential to hold", async () => {
+    const fake = fakeRunner();
+    const wt = worktree();
+    await expect(
+      sandbox(fake, { PATH: binWith("docker"), GEMINI_API_KEY: "k" }).prepare(LAUNCH(wt), {
+        worktreePath: wt,
+        vendor: DelegatedCliKind.Agy,
+        imageCommand: ["agy"],
+      }),
+    ).rejects.toThrow(/agy cannot be pointed at a proxy/u);
+    await expect(
+      sandbox(fake, { PATH: binWith("docker") }).prepare(LAUNCH(wt), claude(wt)),
+    ).rejects.toThrow(/no credential for claude/u);
+    expect(fake.started).toEqual([]);
+  });
+
+  it("when the proxy does not start: what was created is removed", async () => {
+    const fake = fakeRunner();
+    const start: StartSandboxProcess = () => ({
+      firstLine: Promise.reject(new Error("exited (1) before it was ready")),
+      stop: () => undefined,
+    });
+    const wt = worktree();
+    const box = new OciContainerSandbox(SETTINGS, {
+      run: fake.run,
+      start,
+      clock: new RealClock(),
+      source: { PATH: binWith("docker"), ANTHROPIC_API_KEY: "sk-real" },
+      newId: () => "s1",
+    });
+    await expect(box.prepare(LAUNCH(join(wt, "app")), claude(wt))).rejects.toBeInstanceOf(
+      FactorySandboxUnavailableError,
+    );
+    expect(fake.calls.map((call) => call.args.slice(0, 2).join(" "))).toEqual(
+      expect.arrayContaining([
+        "network create",
+        "rm --force",
+        "network rm",
+        "ps --all",
+        "network ls",
+      ]),
+    );
+  });
+
+  it("when a container is still listed after its removal, or the listing fails", async () => {
+    const wt = worktree();
+    const still = fakeRunner((args) => (args[0] === "ps" ? ok("other\nsf-s1-cli\n") : DEFAULT));
+    const prepared = await sandbox(still, {
+      PATH: binWith("docker"),
+      ANTHROPIC_API_KEY: "k",
+    }).prepare(LAUNCH(join(wt, "app")), claude(wt));
+    await expect(prepared.teardown()).rejects.toBeInstanceOf(ContainmentError);
+    const blind = fakeRunner((args) =>
+      args[0] === "network" && args[1] === "ls" ? failed("Cannot connect") : DEFAULT,
+    );
+    const again = await sandbox(blind, { PATH: binWith("docker"), ANTHROPIC_API_KEY: "k" }).prepare(
+      LAUNCH(join(wt, "app")),
+      claude(wt),
+    );
+    await expect(again.teardown()).rejects.toThrow(/cannot list/u);
   });
 });
 
 describe("OciContainerSandbox runs the session in the container", () => {
-  it("starts the proxy on an internal network, then runs the CLI through the runtime", async () => {
-    const { run, calls } = fakeRunner();
+  it("never puts the credential in the session container: the proxy holds it, the session a token", async () => {
+    const fake = fakeRunner();
     const bin = binWith("docker");
     const wt = worktree();
     const source = {
       PATH: `${bin}:relative`,
       HOME: "/Users/me",
-      ANTHROPIC_API_KEY: "sk-secret",
+      ANTHROPIC_API_KEY: "sk-real-key",
       OPENAI_API_KEY: "not-for-claude",
-      AWS_SECRET_ACCESS_KEY: "never",
+      AWS_SECRET_ACCESS_KEY: "aws-secret-value",
     };
-    const prepared = await sandbox(run, source).prepare(LAUNCH(join(wt, "app")), {
-      worktreePath: wt,
-      vendor: DelegatedCliKind.Claude,
-      imageCommand: ["claude"],
-    });
-    expect(calls.map((call) => call.args.slice(0, 2).join(" "))).toEqual([
-      "network create",
-      "run --detach",
-      "network connect",
-      "logs sf-s1-proxy",
-      "inspect --format",
-    ]);
-    expect(calls[0]?.args).toEqual(
+    const prepared = await sandbox(fake, source).prepare(LAUNCH(join(wt, "app")), claude(wt));
+    expect(fake.calls.find((call) => call.args[1] === "create")?.args).toEqual(
       expect.arrayContaining([
         "--internal",
         "com.docker.network.bridge.gateway_mode_ipv4=isolated",
         "com.docker.network.bridge.gateway_mode_ipv6=isolated",
       ]),
     );
-    expect(calls[1]?.args).toContain(
-      "--env=EGRESS_ALLOW_HOSTS=api.anthropic.com,extra.example.com",
-    );
+    // the proxy: the real credential and the token by name, in its client's environment only
+    expect(fake.started).toHaveLength(1);
+    const proxy = fake.started[0];
+    expect(proxy?.args.join(" ")).not.toContain("sk-real-key");
+    expect(proxy?.env).toMatchObject({
+      MODEL_PROXY_CREDENTIAL: "sk-real-key",
+      MODEL_PROXY_RUN_TOKEN: TOKEN,
+    });
+    expect(proxy?.args).toContain(PROXY_ID);
+    // the session: the proxy's address and the token, nothing else
     const { launch } = prepared;
     expect(launch.command).toBe(join(bin, "docker"));
-    expect(launch.stdin).toBe("the prompt");
-    expect(launch.args).toContain("--env=HTTPS_PROXY=http://172.30.0.2:3128");
-    expect(launch.args).toContain(`--volume=${wt}:${wt}:rw`);
+    expect(launch.args).toContain("--env=ANTHROPIC_BASE_URL=http://172.30.0.2:3128");
+    expect(launch.args.join(" ")).not.toMatch(/sk-real-key|aws-secret-value|not-for-claude/u);
+    expect(launch.env).toEqual({ PATH: bin, HOME: "/Users/me", ANTHROPIC_API_KEY: TOKEN });
     expect(launch.args.slice(launch.args.indexOf("--") + 1)).toEqual([
-      "factory-cli:test",
+      CLI_ID,
       "claude",
       "-p",
       "--output-format",
       "stream-json",
     ]);
-    // the credential reaches the runtime client by its name only, and only the vendor's own
-    expect(launch.args.join(" ")).not.toContain("sk-secret");
-    expect(launch.env).toEqual({ PATH: bin, HOME: "/Users/me", ANTHROPIC_API_KEY: "sk-secret" });
 
     await prepared.teardown();
     await prepared.teardown();
-    const removals = calls.slice(5).map((call) => call.args.slice(0, 3).join(" "));
+    expect(fake.stops()).toBe(1);
+    const removals = fake.calls.map((call) => call.args.slice(0, 3).join(" ")).slice(-5);
     expect(removals).toEqual([
       "rm --force sf-s1-cli",
       "rm --force sf-s1-proxy",
@@ -365,53 +414,116 @@ describe("OciContainerSandbox runs the session in the container", () => {
     ]);
   });
 
-  it("runs the target's own code with no network and no credential, even under egress: proxy", async () => {
-    const { run, calls } = fakeRunner();
+  it("runs the target's own code with no network and no credential", async () => {
+    const fake = fakeRunner();
     const wt = worktree();
-    const prepared = await sandbox(run, {
+    const prepared = await sandbox(fake, {
       PATH: binWith("docker"),
-      ANTHROPIC_API_KEY: "sk-secret",
+      ANTHROPIC_API_KEY: "sk-real",
     }).prepare(
       { ...LAUNCH(join(wt, "app")), command: "/usr/local/bin/agboss", args: ["check", "--json"] },
       { worktreePath: wt, imageCommand: ["npx", "--no-install", "agboss"] },
     );
-    expect(calls).toEqual([]);
+    expect(fake.started).toEqual([]);
     const { args, env } = prepared.launch;
     expect(args).toContain("--network=none");
-    expect(args.some((arg) => arg.includes("API_KEY") || arg.includes("PROXY=http"))).toBe(false);
+    expect(args.some((arg) => arg.includes("API_KEY") || arg.includes("BASE_URL"))).toBe(false);
     expect(env).not.toHaveProperty("ANTHROPIC_API_KEY");
     expect(args.slice(args.indexOf("--") + 1)).toEqual([
-      "factory-cli:test",
+      CLI_ID,
       "npx",
       "--no-install",
       "agboss",
       "check",
       "--json",
     ]);
-    await prepared.teardown();
-    expect(calls.map((call) => call.args.slice(0, 2).join(" "))).toEqual([
-      "rm --force",
-      "ps --all",
-    ]);
   });
 
-  it("with egress none starts no proxy and gives the container no network", async () => {
-    const { run, calls } = fakeRunner();
+  it("with egress none starts no proxy and gives the session no network", async () => {
+    const fake = fakeRunner();
     const wt = worktree();
     const prepared = await sandbox(
-      run,
+      fake,
       { PATH: binWith("docker") },
-      {
-        ...SETTINGS,
-        egress: ContainerEgress.None,
-      },
+      { ...SETTINGS, egress: ContainerEgress.None },
     ).prepare(LAUNCH(wt), {
       worktreePath: wt,
       vendor: DelegatedCliKind.Codex,
       imageCommand: ["codex"],
     });
-    expect(calls).toEqual([]);
+    expect(fake.started).toEqual([]);
     expect(prepared.launch.args).toContain("--network=none");
-    expect(prepared.launch.args).toContain("--env=OPENAI_API_KEY");
+  });
+});
+
+describe("leftovers of a factory that is gone", () => {
+  it("are removed before a run; this factory's own and other hosts' are left alone", async () => {
+    const me = `${hostname()}:${String(process.pid)}`;
+    const gone = `${hostname()}:999999`;
+    const fake = fakeRunner((args) => {
+      if (args[0] === "ps" && args.includes("--filter")) {
+        return ok(`sf-old-cli\t${gone}\nsf-mine-cli\t${me}\nsf-far-cli\tother-host:1\n`);
+      }
+      if (args[0] === "network" && args[1] === "ls" && args.includes("--filter")) {
+        return ok(`sf-old-net\t${gone}\n`);
+      }
+      return DEFAULT;
+    });
+    await sandbox(fake, { PATH: binWith("docker") }).ensureAvailable();
+    const removed = fake.calls
+      .filter((call) => call.args[0] === "rm" || call.args[1] === "rm")
+      .map((call) => call.args.join(" "));
+    expect(removed).toEqual(["rm --force sf-old-cli", "network rm sf-old-net"]);
+  });
+
+  it("one that cannot be removed refuses the run", async () => {
+    const fake = fakeRunner((args) => {
+      if (args[0] === "ps" && args.includes("--filter"))
+        return ok(`sf-old-cli\t${hostname()}:999999\n`);
+      if (args[0] === "rm") return failed("permission denied");
+      return DEFAULT;
+    });
+    await expect(
+      sandbox(fake, { PATH: binWith("docker") }).ensureAvailable(),
+    ).rejects.toBeInstanceOf(ContainmentError);
+  });
+});
+
+describe("the credential-holding proxy never outlives a run that did not start", () => {
+  it("a worker image that is missing refuses the run before the proxy starts", async () => {
+    const fake = fakeRunner((args) =>
+      args[0] === "image" && args.at(-1) === "factory-cli:test" ? failed("No such image") : DEFAULT,
+    );
+    const wt = worktree();
+    await expect(
+      sandbox(fake, { PATH: binWith("docker"), ANTHROPIC_API_KEY: "k" }).prepare(
+        LAUNCH(join(wt, "app")),
+        claude(wt),
+      ),
+    ).rejects.toThrow(/not present/u);
+    expect(fake.started).toEqual([]);
+  });
+
+  it("a failure after the proxy started stops it and removes everything before the error surfaces", async () => {
+    const fake = fakeRunner((args) =>
+      args[0] === "network" && args[1] === "connect" ? failed("boom") : DEFAULT,
+    );
+    const wt = worktree();
+    await expect(
+      sandbox(fake, { PATH: binWith("docker"), ANTHROPIC_API_KEY: "k" }).prepare(
+        LAUNCH(join(wt, "app")),
+        claude(wt),
+      ),
+    ).rejects.toThrow(/cannot attach the model proxy/u);
+    expect(fake.started).toHaveLength(1);
+    expect(fake.stops()).toBe(1);
+    const after = fake.calls.map((call) => call.args.slice(0, 2).join(" "));
+    expect(after.slice(after.indexOf("network connect") + 1)).toEqual([
+      "rm --force",
+      "rm --force",
+      "network rm",
+      "ps --all",
+      "network ls",
+    ]);
   });
 });

@@ -2,6 +2,7 @@ import { AllowAmbientEffects, Clock, Injectable, type InferEnv } from "@agboss/c
 import { factoryEnv } from "../../environments/factory.env.js";
 import { runProjectCode } from "../delegated-cli/sandbox/run-sandboxed.js";
 import { FactoryProfileService } from "../profile/factory-profile.service.js";
+import type { ProjectDir } from "../agboss-cli/agboss-cli.ports.js";
 import { ProjectTestPort, type ProjectTestRun } from "./project-tests.port.js";
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000;
@@ -28,14 +29,14 @@ export class ProjectTestRunnerService implements ProjectTestPort {
     private readonly clock: Clock,
   ) {}
 
-  async run(cwd: string, signal: AbortSignal): Promise<ProjectTestRun> {
+  async run(dir: ProjectDir, signal: AbortSignal): Promise<ProjectTestRun> {
     const run = await runProjectCode(
       await this.profiles.current(),
       {
         command: this.settings.npmBinary,
         args: ["test"],
         imageCommand: ["npm"],
-        cwd,
+        dir,
         timeoutMs: FIFTEEN_MINUTES,
         signal,
       },

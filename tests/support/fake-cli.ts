@@ -6,6 +6,7 @@ export type FakeStep =
   | { readonly emit: unknown }
   | { readonly write: string; readonly content: string }
   | { readonly writeAt: string; readonly content: string }
+  | { readonly symlinkAt: string; readonly target: string }
   | { readonly sleep: number }
   | { readonly background: number }
   | { readonly daemon: number }
@@ -32,6 +33,10 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const target = path.join(scenario.worktree, step.writeAt);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, step.content);
+    } else if ("symlinkAt" in step) {
+      const link = path.join(scenario.worktree, step.symlinkAt);
+      fs.mkdirSync(path.dirname(link), { recursive: true });
+      fs.symlinkSync(step.target, link);
     } else if ("rewriteKeepingTimes" in step) {
       const target = path.join(scenario.worktree, step.rewriteKeepingTimes);
       const before = fs.statSync(target);

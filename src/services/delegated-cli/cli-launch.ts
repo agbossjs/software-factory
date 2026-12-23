@@ -109,6 +109,12 @@ export function launchOf(request: LaunchRequest, source: NodeJS.ProcessEnv): Cli
           "--strict-mcp-config",
           "--mcp-config",
           '{"mcpServers":{}}',
+          // the checkout's own settings (.claude/settings*.json: hooks, apiKeyHelper, env) are
+          // never read, and no hook of any source runs
+          "--setting-sources",
+          "user",
+          "--settings",
+          '{"disableAllHooks":true}',
           "--no-session-persistence",
           ...modelArgs(request.model, "--model"),
         ],
