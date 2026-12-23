@@ -1,6 +1,10 @@
 import { isAbsolute, relative, resolve } from "node:path";
-import { DirtyWorktreeError, InvalidTargetError } from "../../errors/factory-errors.js";
-import { changedBetween } from "../git/git-integrity.js";
+import {
+  BoundaryViolationError,
+  DirtyWorktreeError,
+  InvalidTargetError,
+} from "../../errors/factory-errors.js";
+import { changedBetween, metadataChangeOf, metadataUnchanged } from "../git/git-integrity.js";
 import type {
   GitWorktreeReadPort,
   GitWorktreeWritePort,
@@ -44,9 +48,22 @@ export class WorkspaceBoundaryGuard {
   ) {}
 
   /** Records HEAD; a worktree that is not clean cannot be told apart from the session's work, so it is refused. */
-  async snapshot(worktree: WorktreeRef): Promise<WorkspaceSnapshot> {
+  async snapshot(worktree: WorktreeRef, recorded?: string): Promise<WorkspaceSnapshot> {
     // the config is checked (and refused when it names a program) before git is asked anything
     const metadata = await this.reads.metadataDigest(worktree);
+    // what changed since the worktree was made (an earlier node, the host) is not a baseline: the
+    // worktree goes, by file-system operations only
+    if (recorded !== undefined && !metadataUnchanged(recorded, metadata)) {
+      const refusal = new BoundaryViolationError([
+        `.git (the worktree's git metadata changed since it was made: ${metadataChangeOf(recorded, metadata, worktree.gitDir)})`,
+      ]);
+      try {
+        await this.writes.discardTampered(worktree);
+      } catch (cleanup) {
+        Object.assign(refusal, { cause: cleanup });
+      }
+      throw refusal;
+    }
     const nested = await this.reads.nestedGitEntries(worktree);
     if (nested.length > 0) {
       throw new InvalidTargetError(
@@ -74,13 +91,17 @@ export class WorkspaceBoundaryGuard {
   async inspect(snapshot: WorkspaceSnapshot): Promise<BoundaryInspection> {
     // a config that now names a program is as much a change as any other: the digest refuses it
     const digest = await this.reads.metadataDigest(snapshot.worktree).catch((error: unknown) => {
-      if (error instanceof InvalidTargetError) return undefined;
+      if (error instanceof InvalidTargetError) return error;
       throw error;
     });
-    if (digest !== snapshot.metadata) {
+    if (typeof digest !== "string" || !metadataUnchanged(snapshot.metadata, digest)) {
+      const what =
+        typeof digest === "string"
+          ? metadataChangeOf(snapshot.metadata, digest, snapshot.worktree.gitDir)
+          : digest.message;
       return {
         changed: [".git"],
-        violations: [".git (the worktree's git metadata changed)"],
+        violations: [`.git (the worktree's git metadata changed: ${what})`],
         tampered: true,
       };
     }
@@ -91,9 +112,10 @@ export class WorkspaceBoundaryGuard {
     if (nested.length > 0) {
       return {
         changed: nested.map((entry) => entry.path),
-        violations: nested.map(
-          (entry) =>
-            `${entry.path} (a .git ${entry.symlink ? "link" : "entry"} inside the worktree)`,
+        violations: nested.map((entry) =>
+          entry.unreadable === true
+            ? `${entry.path} (a directory that cannot be read)`
+            : `${entry.path} (a .git ${entry.symlink ? "link" : "entry"} inside the worktree)`,
         ),
         tampered: true,
       };
@@ -128,11 +150,16 @@ export class WorkspaceBoundaryGuard {
         ...named,
         ...links
           .filter((path) => !named.includes(path))
-          .map((path) => `${path} (a symbolic link made or changed)`),
+          .map((path) => `${path} (a symbolic or hard link made or changed)`),
         ...gitlinks.map((path) => `${path} (a submodule entry added, repointed or removed)`),
       ],
       tampered: false,
     };
+  }
+
+  /** Removes a worktree whose git metadata cannot be trusted, with no git command. */
+  discard(snapshot: WorkspaceSnapshot): Promise<void> {
+    return this.writes.discardTampered(snapshot.worktree);
   }
 
   /** Puts the worktree back to the snapshot. */

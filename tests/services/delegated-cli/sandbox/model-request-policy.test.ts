@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   allowedBetas,
+  checkedRequest,
   requestProblem,
 } from "../../../../src/services/delegated-cli/sandbox/model-request-policy.js";
 
@@ -90,6 +91,41 @@ describe("what an Anthropic model call may ask", () => {
     );
   });
 
+  it.each([
+    [
+      "a duplicate key inside a tool",
+      '{"model":"claude-sonnet-4-5","messages":[],"tools":[{"type":"web_fetch_20250910","type":"custom","name":"x"}]}',
+    ],
+    [
+      "a duplicate key spelled with an escape",
+      '{"model":"claude-sonnet-4-5","messages":[],"\\u006dodel":"claude-opus-4-1"}',
+    ],
+  ])("refuses %s", (_name, text) => {
+    expect(requestProblem("anthropic", "/v1/messages", Buffer.from(text))).toContain(
+      "duplicate key",
+    );
+  });
+
+  it("refuses a body nested deeper than the protocol needs, without recursing into it", () => {
+    const depth = 20_000;
+    const text = `{"model":"claude-sonnet-4-5","messages":${"[".repeat(depth)}${"]".repeat(depth)}}`;
+    expect(requestProblem("anthropic", "/v1/messages", Buffer.from(text))).toContain(
+      "nested deeper",
+    );
+  });
+
+  it.each([
+    ["auto", "auto", undefined],
+    ["a named tool", { type: "tool", name: "x" }, undefined],
+    ["any", { type: "any", disable_parallel_tool_use: true }, undefined],
+    ["a server tool", { type: "web_search_20250305" }, "tool_choice"],
+    ["an MCP choice", { type: "mcp", server_label: "x" }, "tool_choice"],
+  ])("tool_choice %s", (_name, choice, reason) => {
+    const problem = anthropic({ ...user("hi"), tool_choice: choice });
+    if (reason === undefined) expect(problem).toBeUndefined();
+    else expect(problem).toContain(reason);
+  });
+
   it("never echoes more than a little of what the request named", () => {
     const long = "x".repeat(5000);
     expect((anthropic({ ...user("hi"), [long]: 1 }) ?? "").length).toBeLessThan(120);
@@ -126,6 +162,28 @@ describe("what an Anthropic model call may ask", () => {
 });
 
 describe("what an OpenAI model call may ask", () => {
+  it.each([
+    ["/v1/responses", { model: "gpt-5", input: "hi" }],
+    ["/v1/chat/completions", { model: "gpt-5", messages: [{ role: "user", content: "hi" }] }],
+  ])("%s: a body that leaves store out is sent with store: false", (path, value) => {
+    const checked = checkedRequest("openai", path, body(value));
+    expect("forward" in checked && JSON.parse(checked.forward.toString("utf8"))).toMatchObject({
+      store: false,
+    });
+  });
+
+  it.each([
+    ["a function", { type: "function", name: "f" }, undefined],
+    ["a chat function", { type: "function", function: { name: "f" } }, undefined],
+    ["required", "required", undefined],
+    ["a hosted tool", { type: "web_search_preview" }, "tool_choice"],
+    ["allowed tools", { type: "allowed_tools", mode: "auto", tools: [] }, "tool_choice"],
+  ])("tool_choice %s", (_name, choice, reason) => {
+    const problem = openai({ input: "hi", tool_choice: choice });
+    if (reason === undefined) expect(problem).toBeUndefined();
+    else expect(problem).toContain(reason);
+  });
+
   it.each([
     "gpt-4o-search-preview",
     "gpt-4o-realtime-preview",

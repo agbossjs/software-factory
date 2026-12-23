@@ -129,7 +129,15 @@ async function startOf(run: RunSandboxCommand, pid: number): Promise<string | un
  * start time tells this process from a later one that got the same pid.
  */
 export async function factoryOwner(run: RunSandboxCommand): Promise<string> {
-  return `${hostname()}:${String(process.pid)}:${(await startOf(run, process.pid)) ?? "unknown"}`;
+  const started = await startOf(run, process.pid);
+  // without it a later sweep could not tell this factory from one that is gone: no container
+  if (started === undefined) {
+    throw new FactorySandboxUnavailableError(
+      IsolationMode.Container,
+      "this factory's own start time cannot be read (ps): its containers could not be told from a dead factory's",
+    );
+  }
+  return `${hostname()}:${String(process.pid)}:${started}`;
 }
 
 /**
@@ -142,6 +150,8 @@ async function ownerAlive(run: RunSandboxCommand, owner: string): Promise<boolea
   const pid = Number(parts.pop());
   if (parts.join(":") !== hostname()) return undefined;
   if (!Number.isInteger(pid) || pid <= 0) return false;
+  // a label from before start times were required: never swept on a guess
+  if (started === "unknown") return undefined;
   const now = await startOf(run, pid);
   return now !== undefined && now === started;
 }
