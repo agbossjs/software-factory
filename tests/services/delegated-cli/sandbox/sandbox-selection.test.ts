@@ -107,12 +107,12 @@ describe("the target's own code runs in the profile's sandbox, never on the host
     async (isolation) => {
       const repo = standaloneRepo();
       const { agboss, tests, log } = setup(isolation);
-      await expect(agboss.checkJson(repo.root)).rejects.toBeInstanceOf(
-        FactorySandboxUnavailableError,
-      );
-      await expect(tests.run(repo.root, new AbortController().signal)).rejects.toBeInstanceOf(
-        FactorySandboxUnavailableError,
-      );
+      await expect(
+        agboss.checkJson({ worktreePath: repo.root, cwd: repo.root }),
+      ).rejects.toBeInstanceOf(FactorySandboxUnavailableError);
+      await expect(
+        tests.run({ worktreePath: repo.root, cwd: repo.root }, new AbortController().signal),
+      ).rejects.toBeInstanceOf(FactorySandboxUnavailableError);
       expect(existsSync(log)).toBe(false);
     },
   );
@@ -120,8 +120,11 @@ describe("the target's own code runs in the profile's sandbox, never on the host
   it("host-post-check runs them on the host, as that mode says", async () => {
     const repo = standaloneRepo();
     const { agboss, tests, log } = setup(IsolationMode.HostPostCheck);
-    expect((await agboss.checkJson(repo.root)).exitCode).toBe(0);
-    expect((await tests.run(repo.root, new AbortController().signal)).exitCode).toBe(0);
+    expect((await agboss.checkJson({ worktreePath: repo.root, cwd: repo.root })).exitCode).toBe(0);
+    expect(
+      (await tests.run({ worktreePath: repo.root, cwd: repo.root }, new AbortController().signal))
+        .exitCode,
+    ).toBe(0);
     expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
   });
 });

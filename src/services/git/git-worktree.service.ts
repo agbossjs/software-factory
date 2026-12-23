@@ -7,6 +7,7 @@ import {
   GitWorktreeWritePort,
   type WorktreeHandle,
 } from "./git-worktree.ports.js";
+import { nestedGitEntries, removeNestedGitEntries, type NestedGitEntry } from "./nested-git.js";
 import { parsePorcelainZ, parseWorktreeList, type ChangedPath } from "./porcelain.js";
 import { gitMetadataDigest, signatureOf } from "./git-integrity.js";
 import { runGit, SAFE_DIFF_FLAGS } from "./run-git.js";
@@ -51,7 +52,14 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
 
   async status(worktreePath: string): Promise<readonly ChangedPath[]> {
     return parsePorcelainZ(
-      await runGit(worktreePath, ["status", "--porcelain", "-z", "--untracked-files=all"]),
+      await runGit(worktreePath, [
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        // git never enters a submodule: its config and hooks would run here
+        "--ignore-submodules=all",
+      ]),
     );
   }
 
@@ -81,6 +89,7 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
     const out = await runGit(worktreePath, [
       "diff",
       ...SAFE_DIFF_FLAGS,
+      "--ignore-submodules=all",
       "--name-only",
       "-z",
       from,
@@ -130,11 +139,33 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
 
   async preparePatch(worktreePath: string, head: string): Promise<string> {
     await runGit(worktreePath, ["add", "--intent-to-add", "--all"]);
-    return runGit(worktreePath, ["diff", ...SAFE_DIFF_FLAGS, "--no-color", head]);
+    return runGit(worktreePath, [
+      "diff",
+      ...SAFE_DIFF_FLAGS,
+      "--ignore-submodules=all",
+      "--no-color",
+      head,
+    ]);
   }
 
   async revert(worktreePath: string, head: string): Promise<void> {
     await runGit(worktreePath, ["reset", "--hard", head]);
-    await runGit(worktreePath, ["clean", "-fdx"]);
+    // -ff: nested repositories too; git skips every entry named .git, so those go by hand
+    await runGit(worktreePath, ["clean", "-ffdx"]);
+    await removeNestedGitEntries(worktreePath);
+  }
+
+  async gitlinks(worktreePath: string): Promise<readonly string[]> {
+    const out = await runGit(worktreePath, ["ls-files", "--stage", "-z"]);
+    return out
+      .split("\0")
+      .filter((line) => line.startsWith("160000 "))
+      .map((line) => line.split("\t", 2)[1] ?? "")
+      .filter((path) => path !== "")
+      .sort();
+  }
+
+  nestedGitEntries(worktreePath: string): Promise<readonly NestedGitEntry[]> {
+    return nestedGitEntries(worktreePath);
   }
 }
