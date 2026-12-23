@@ -19,6 +19,7 @@ function action(over: {
     metadataDigest: () => Promise.resolve(over.digest),
     status: git("status"),
     diffNames: git("diffNames"),
+    linksAmong: git("linksAmong"),
   };
   const writes = {
     discardTampered: () => {
