@@ -97,6 +97,7 @@ describe("the OS sandbox's rules", () => {
       readOnlyPaths: ["/home/me/.nvm/versions/node/v24"],
       cwd: "/home/me/w/exec-1/app",
       model: undefined,
+      toolchainPaths: [],
       command: "/usr/bin/agboss",
       args: ["check", "--json"],
       seccompFd: 3,
@@ -135,11 +136,16 @@ describe("the OS sandbox's rules", () => {
       readOnlyPaths: [],
       cwd: "/w",
       model: { runDir: "/tmp/sf-run-1", node: "/usr/bin/node", port: 3128 },
+      toolchainPaths: ["/opt/node-24"],
       command: "claude",
       args: ["-p"],
       seccompFd: 3,
     });
     expect(session).toContain("--unshare-net");
+    // a vendor session reads an allowlisted root (it has a Unix socket to its proxy), not the host's tree
+    expect(session.join(" ")).not.toContain("--ro-bind / /");
+    expect(session.join(" ")).toContain("--ro-bind-try /usr /usr");
+    expect(session.join(" ")).toContain("--ro-bind /opt/node-24 /opt/node-24");
     expect(session.join(" ")).toContain("--ro-bind /tmp/sf-run-1 /run/factory");
     expect(session.slice(session.indexOf("--") + 1)).toEqual([
       "/usr/bin/node",
@@ -237,15 +243,21 @@ describe("the seccomp filter of a Linux run", () => {
     ["x64", 0xc000003e, 41, [248, 249, 250], 0x40000000 + 41],
     ["arm64", 0xc00000b7, 198, [217, 218, 219], undefined],
   ] as const)(
-    "%s: no io_uring, no kernel keyring; sockets and everything else pass",
+    "%s: no io_uring, no kernel keyring, no Unix socket for the target's code; everything else passes",
     (arch, audit, socketNr, keyring, x32) => {
       const program = sandboxSeccompFilter(arch);
       expect(runFilter(program, { nr: 425, arch: audit, arg0: 0 })).toBe(EACCES);
       for (const nr of keyring)
         expect(runFilter(program, { nr, arch: audit, arg0: 0 })).toBe(EPERM);
-      // the run's own network namespace keeps the host's sockets out: socket() itself passes
-      expect(runFilter(program, { nr: socketNr, arch: audit, arg0: 1 })).toBe(ALLOW);
+      // the target's code opens no Unix socket (one outside the hidden dirs would be a way out);
+      // other socket families pass, the run's own network namespace keeps them local
+      expect(runFilter(program, { nr: socketNr, arch: audit, arg0: 1 })).toBe(EACCES);
+      expect(runFilter(program, { nr: socketNr, arch: audit, arg0: 2 })).toBe(ALLOW);
       expect(runFilter(program, { nr: 0, arch: audit, arg0: 1 })).toBe(ALLOW);
+      // a vendor session needs its socket to the model proxy
+      const vendor = sandboxSeccompFilter(arch, { denyUnixSockets: false });
+      expect(runFilter(vendor, { nr: socketNr, arch: audit, arg0: 1 })).toBe(ALLOW);
+      expect(runFilter(vendor, { nr: 425, arch: audit, arg0: 0 })).toBe(EACCES);
       // another architecture's calls are not judged: they kill
       expect(runFilter(program, { nr: socketNr, arch: 0x40000003, arg0: 1 })).toBe(KILL);
       if (x32 !== undefined)
@@ -352,7 +364,7 @@ const PROBE = String.raw`#!/usr/bin/env node
 const fs = require("node:fs");
 const net = require("node:net");
 const can = (fn) => { try { fn(); return true; } catch { return false; } };
-const [secret, outside, port, socketPath, tmpSecret, testPid] = process.argv.slice(2);
+const [secret, outside, port, socketPath, tmpSecret, testPid, visibleSocket] = process.argv.slice(2);
 // the model proxy, when this run has one: its status for a path and a key (never an upstream call:
 // the paths asked for are refused by the proxy itself)
 const viaProxy = async (path, key) => {
@@ -369,8 +381,8 @@ const viaProxy = async (path, key) => {
 const daemon = require("node:child_process").spawn("/bin/sleep", ["120"], { detached: true, stdio: "ignore" });
 daemon.unref();
 fs.writeFileSync("daemon.pid", String(daemon.pid));
-const viaUnix = () => new Promise((resolve) => {
-  const socket = net.connect(socketPath, () => { resolve(true); socket.destroy(); });
+const viaUnix = (path = socketPath) => new Promise((resolve) => {
+  const socket = net.connect(path, () => { resolve(true); socket.destroy(); });
   socket.once("error", () => resolve(false));
 });
 // the test process has PII_PSEUDONYM_KEY in its environment (vitest.config.ts)
@@ -404,6 +416,7 @@ const reach = () => new Promise((resolve) => {
     proxyFiles: await viaProxy("/v1/files", process.env.ANTHROPIC_API_KEY ?? ""),
     proxyAttackerKey: await viaProxy("/v1/messages", "sk-ant-attacker"),
     unixSocket: await viaUnix(),
+    visibleUnixSocket: await viaUnix(visibleSocket),
     parentEnv: parentEnv(),
     swappedWorktree: swapWorktree(),
   };
@@ -444,6 +457,14 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
     });
     unixListener.listen(socketPath);
     await once(unixListener, "listening");
+    // a Unix socket the sandbox can see (a database, a daemon socket outside the hidden dirs)
+    const visibleSocket = join(worktree, "db.sock");
+    const visibleListener = createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.end("db");
+    });
+    visibleListener.listen(visibleSocket);
+    await once(visibleListener, "listening");
     const clock = new RealClock();
     const sandbox = new OsNativeSandbox({
       run: hostSandboxCommand(clock),
@@ -462,6 +483,7 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
           socketPath,
           tmpSecret,
           String(process.pid),
+          visibleSocket,
         ],
         stdin: "",
         cwd: worktree,
@@ -490,6 +512,7 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
       await prepared.teardown();
       listener.close();
       unixListener.close();
+      visibleListener.close();
     }
     expect(existsSync(join(home, "outside.txt"))).toBe(false);
     // teardown killed the daemon the run left behind
@@ -526,8 +549,65 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
     expect(String(result["home"])).not.toContain("sf-home-");
   });
 
+  it("a vendor session: its proxy is pinned to the session's model; the host's proxy variables stay out", async () => {
+    const home = scratchDir("sf-home-");
+    const worktree = join(home, "work", "exec-1");
+    mkdirSync(worktree, { recursive: true });
+    writeFileSync(join(worktree, ".git"), "gitdir: /nowhere\n");
+    const clock = new RealClock();
+    const sandbox = new OsNativeSandbox({
+      run: hostSandboxCommand(clock),
+      clock,
+      source: { PATH: process.env["PATH"] ?? "", HOME: home, ANTHROPIC_API_KEY: "sk-test-only" },
+      acceptUntrackedSpawnRisk: true,
+    });
+    const prepared = await sandbox.prepare(
+      {
+        command: "/usr/bin/true",
+        args: [],
+        stdin: "",
+        cwd: worktree,
+        env: {
+          PATH: process.env["PATH"] ?? "",
+          HOME: home,
+          HTTPS_PROXY: "http://proxy.example:3128",
+          http_proxy: "http://proxy.example:3128",
+          NO_PROXY: "*",
+        },
+      },
+      {
+        worktreePath: worktree,
+        imageCommand: ["claude"],
+        vendor: DelegatedCliKind.Claude,
+        model: "claude-sonnet-4-5",
+      },
+    );
+    try {
+      const env = prepared.launch.env;
+      expect(Object.keys(env).filter((key) => /_proxy$/iu.test(key))).toEqual([]);
+      if (LIVE === "darwin") {
+        // the in-process proxy listens on the host's loopback: another model is refused there
+        const response = await fetch(`${env["ANTHROPIC_BASE_URL"] ?? ""}/v1/messages`, {
+          method: "POST",
+          headers: {
+            "x-api-key": env["ANTHROPIC_API_KEY"] ?? "",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ model: "claude-opus-4-1", max_tokens: 1, messages: [] }),
+        });
+        expect(response.status).toBe(403);
+        expect(await response.text()).toContain("the session's is");
+      }
+    } finally {
+      await prepared.teardown();
+    }
+  });
+
   it("the target's own code: the same walls, no network and no credential", async () => {
-    expect(await probe(undefined)).toMatchObject({
+    const result = await probe(undefined);
+    // on Linux the target's code opens no Unix socket at all, even one it can see
+    if (LIVE === "linux") expect(result["visibleUnixSocket"]).toBe(false);
+    expect(result).toMatchObject({
       readSecret: false,
       readTmp: false,
       wroteWorktree: true,

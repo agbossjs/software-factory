@@ -292,6 +292,7 @@ export class SupportWorkflowFinish {}
 
 ```ts file=src/support/workflows/support/support.workflow.ts
 import { Workflow, onStart, toAgent, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { WorkflowStartTextDto } from "@agboss/core/dto";
 import { OrderDeskA2AAgent } from "../../a2a/order-desk.a2a-agent.js";
 import { SupportHttpAuthenticator } from "../../a2a/support.http-authenticator.js";
@@ -303,7 +304,7 @@ import { SupportWorkflowStart } from "./support.workflow-start.js";
 @Workflow({
   name: "support-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(SupportWorkflowStart)
       .toAgent(SupportAgent)
@@ -817,6 +818,7 @@ carries `isRemote: true` (its names are in `entry` / `callChain`, never in the m
 <!-- snippet-context
 import { Agent, LimitError, Workflow, WorkflowFinish, WorkflowStart, onStart, toFinish, inline, Ttl } from "@agboss/core";
 import { WorkflowFinishTextDto, WorkflowStartTextDto } from "@agboss/core/dto";
+import { days } from "@agboss/core/units";
 @Agent({ name: "orders-agent", description: "Orders", prompt: inline("Answer."), model: "moonshotai/kimi-k2.6" })
 export class OrdersAgent {}
 @WorkflowStart({ name: "orders-workflow-start", description: "A question", input: WorkflowStartTextDto })
@@ -831,7 +833,7 @@ export class LoopedWorkflowFinish {}
 @Workflow({
   name: "orders-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(OrdersWorkflowStart)
       .toAgent(OrdersAgent) // its tool calls the billing application over A2A

@@ -167,6 +167,7 @@ export class TicketFiledWorkflowFinish {}
 
 ```ts file=src/ticket/workflows/ticket/ticket.workflow.ts
 import { Workflow, optional, onStart, toAgent, toAction, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { FileTicketAction } from "../../actions/file-ticket.action.js";
 import { TicketTriageAgent } from "../../agents/ticket-triage/ticket-triage.agent.js";
 import { CustomerDto } from "../../dto/customer.dto.js";
@@ -181,7 +182,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "ticket-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(TicketWorkflowStart) // a start's map of fields: one value per field
       .toAgent(TicketTriageAgent)
@@ -997,6 +998,7 @@ import {
   toAction,
   Ttl,
 } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { WorkflowStartTextDto } from "@agboss/core/dto";
 import { ArchiveArticleAction } from "../../actions/archive-article.action.js";
 import { IndexArticleAction } from "../../actions/index-article.action.js";
@@ -1023,7 +1025,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "article-review-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(ArticleReviewWorkflowStart)
       .toAgent(SectionSplitterAgent)
@@ -1481,6 +1483,7 @@ export class PanelScoreArbiter {
 
 ```ts file=src/panel/workflows/panel/panel.workflow.ts
 import { StepError, Workflow, listOf, onStart, toAgent, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { seconds } from "@agboss/core/units";
 import { CulturePanelAgent } from "../../agents/culture-panel/culture-panel.agent.js";
 import { PanelVerdictAgent } from "../../agents/panel-verdict/panel-verdict.agent.js";
@@ -1498,7 +1501,7 @@ import { PanelWorkflowStart } from "./panel.workflow-start.js";
   defaults: { actions: { timeout: seconds(30) } },
   name: "panel-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(PanelWorkflowStart)
       .inParallel([toAgent(SkillsPanelAgent), toAgent(CulturePanelAgent), toAgent(RiskPanelAgent)])
@@ -1641,6 +1644,7 @@ export class DealUnreviewedWorkflowFinish {}
 
 ```ts file=src/deal/workflows/deal/deal.workflow.ts
 import { StepError, Workflow, listOf, onStart, toAgent, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { minutes, seconds } from "@agboss/core/units";
 import { DealCriticAgent } from "../../agents/deal-critic/deal-critic.agent.js";
 import { DealLegalAgent } from "../../agents/deal-legal/deal-legal.agent.js";
@@ -1660,7 +1664,7 @@ import { DealWorkflowStart } from "./deal.workflow-start.js";
   defaults: { actions: { timeout: seconds(30) } },
   name: "deal-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(DealWorkflowStart)
       .inParallel([
@@ -1836,6 +1840,7 @@ import {
   toFinish,
   Ttl,
 } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { MarkVendorFailedAction } from "../../actions/mark-vendor-failed.action.js";
 import { VendorCheckerAgent } from "../../agents/vendor-checker/vendor-checker.agent.js";
 import { VendorCheckFailedDto } from "../../dto/vendor-check-failed.dto.js";
@@ -1852,7 +1857,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "vendor-check-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(VendorCheckWorkflowStart)
       .toAgent(VendorCheckerAgent)
@@ -2001,6 +2006,7 @@ import {
   toWorkflow,
   Ttl,
 } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { VendorCheckFailedDto } from "../../dto/vendor-check-failed.dto.js";
 import { VendorRejectedDto } from "../../dto/vendor-rejected.dto.js";
 import { VendorScoreDto } from "../../dto/vendor-score.dto.js";
@@ -2020,7 +2026,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "single-vendor-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(SingleVendorWorkflowStart)
       .toWorkflow(VendorCheckWorkflow)
@@ -2130,6 +2136,7 @@ export class RecoveredWorkflowFinish {}
 
 ```ts file=src/payment/workflows/payment-recovery/payment-recovery.workflow.ts
 import { Workflow, onStart, toAction, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { SendInvoiceAction } from "../../actions/send-invoice.action.js";
 import { PaymentDoneDto } from "../../dto/payment-done.dto.js";
 import { PaymentRequestDto } from "../../dto/payment-request.dto.js";
@@ -2141,7 +2148,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "payment-recovery-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(PaymentRecoveryWorkflowStart)
       .toAction(SendInvoiceAction)
@@ -2153,6 +2160,7 @@ export class PaymentRecoveryWorkflow {}
 
 ```ts file=src/payment/workflows/pay/pay.workflow.ts
 import { StepError, Workflow, onStart, toWorkflow, toAction, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { ChargeCardAction } from "../../actions/charge-card.action.js";
 import { PaymentDoneDto } from "../../dto/payment-done.dto.js";
 import { PaymentRequestDto } from "../../dto/payment-request.dto.js";
@@ -2166,7 +2174,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "pay-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(PayWorkflowStart)
       .toAction(ChargeCardAction)
@@ -2340,6 +2348,7 @@ export class TopicFailedWorkflowFinish {}
 
 ```ts file=src/topic/workflows/topic-research/topic-research.workflow.ts
 import { StepError, Workflow, onAction, listOf, oneOf, onStart, toAction, toAgent, toFinish, toWorkflow, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { MarkTopicFailedAction } from "../../actions/mark-topic-failed.action.js";
 import { SplitTopicAction } from "../../actions/split-topic.action.js";
 import { TopicMergeAgent } from "../../agents/topic-merge/topic-merge.agent.js";
@@ -2357,7 +2366,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "topic-research-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(TopicResearchWorkflowStart)
       .toAgent(TopicResearcherAgent)
@@ -2619,6 +2628,7 @@ export class OrderShippedWorkflowFinish {}
 
 ```ts file=src/order/workflows/order/order.workflow.ts
 import { Workflow, onAction, onStart, toAction, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { ChargeOrderCardAction } from "../../actions/charge-order-card.action.js";
 import { ConfirmOrderAction } from "../../actions/confirm-order.action.js";
 import { NotifyFinanceAction } from "../../actions/notify-finance.action.js";
@@ -2641,7 +2651,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "order-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(OrderWorkflowStart)
       .toAction(ReserveStockAction)
@@ -2827,6 +2837,7 @@ export class TripBookedAction implements ActionHandler<TripBookedAction> {
 
 ```ts file=src/trip/workflows/trip/trip.workflow.ts
 import { Workflow, onStart, toFinish, toAction, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { BookFlightAction } from "../../actions/book-flight.action.js";
 import { BookHotelAction } from "../../actions/book-hotel.action.js";
 import { TripBookedAction } from "../../actions/trip-booked.action.js";
@@ -2843,7 +2854,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "trip-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(TripWorkflowStart)
       .inParallel([toAction(BookFlightAction), toAction(BookHotelAction)])

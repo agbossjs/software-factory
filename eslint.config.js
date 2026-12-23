@@ -36,5 +36,10 @@ export default tseslint.config(
     plugins: { agboss: agbossPlugin },
     rules: { "agboss/no-internal-import": "error" },
   },
-  { files: ["**/*.js"], ...tseslint.configs.disableTypeChecked },
+  { files: ["**/*.{js,mjs}"], ...tseslint.configs.disableTypeChecked },
+  {
+    // the framework pin scripts (ported from agbossjs/postgres) run on Node, untyped
+    files: ["scripts/**/*.mjs"],
+    languageOptions: { globals: { process: "readonly", console: "readonly", URL: "readonly" } },
+  },
 );

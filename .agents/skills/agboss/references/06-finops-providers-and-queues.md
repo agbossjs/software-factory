@@ -217,8 +217,8 @@ or a transport with `complete(request)`.
 - **The cascade**: a component's `modelProvider`, else its `@Workflow({ modelProvider })`, else the
   application's. A model nothing in the cascade serves, or a component that names no model and no
   provider, is `[model.missing-provider]`, at assembly, before any call.
-- **A model's kind is its provider's**: a `ModelDriver` (what the three driver functions return) speaks chat (`OpenRouterDriver`,
-  `OpenAiCompatibleDriver`, or a transport class) or decisions (`DecisionsDriver` — Jev and the
+- **A model's kind is its provider's**: a `ModelDriver` (what the driver functions return) speaks chat (`OpenRouterDriver`,
+  `OpenAiCompatibleDriver`, `GeminiDriver`, `VertexGeminiDriver`, or a transport class) or decisions (`DecisionsDriver` — Jev and the
   other decision models in `DECISION_MODELS`, for routers, guardrails, decision judges and arbiters). A chat model
   on a decisions provider, or a decision model on a chat one, is `[model.incompatible-provider]`. So
   the application's `modelProvider` is the chat one, and a router, guardrail or arbiter on Jev names
@@ -356,6 +356,30 @@ served model's endpoints: a pinned host that does not serve it, or no allowed ho
 quantization, is `[model.no-matching-endpoint]`; the endpoints are never asked at start. Other drivers'
 options: `OpenAiCompatibleDriver({ baseUrl, apiKey?, headers?, requestFields? })` (the request fields an
 OpenAI-compatible server takes beyond the Chat Completions ones), `DecisionsDriver({ baseUrl, apiKey?, headers?, path?, knownModels? })`.
+Gemini speaks its own API on no SDK (#1518): `GeminiDriver({ apiKey: secret("GEMINI_API_KEY"), baseUrl?, headers? })` (Google AI Studio)
+and `VertexGeminiDriver({ project, location, credentials: secret("GCP_SERVICE_ACCOUNT_JSON"), tokenUrl?, headers? })` (Vertex AI, a region or
+`"global"`; the service-account key's JSON is exchanged for an OAuth2 token, signed with `node:crypto`, never read from the machine's own
+credentials); thinking is `Reasoning.on({ budget })` on Gemini 2.5 and `Reasoning.on({ effort })` on Gemini 3, the thinking is billed as output,
+and an explicit `PromptCaching.on(…)` on a Gemini model is `[model.unsupported-setting]` (its caching is automatic).
+AWS and Azure speak their own APIs on no SDK too (#1618): `BedrockDriver({ region, auth?, baseUrl?, headers?, guardrail?, knownModels? })`
+(Bedrock's `Converse` and `ConverseStream`, SigV4-signed, `cachePoint`s, thinking with its signatures) and `AzureOpenAIDriver({ endpoint, auth, mode?, apiVersion?, deployments?, headers?, knownModels? })`
+(Azure OpenAI and AI Foundry: `mode` `"deployments"` (default), `"v1"` or `"foundry"`; `deployments` maps a canonical model name — `"o4-mini"` — to the
+resource's deployment name, so the capability checks stay by the canonical name). How they authenticate is a plain descriptor: `AwsAuth.iam()` (the
+workload's role: environment keys, EKS Pod Identity, IRSA, ECS, EC2 — default; `agboss check` asks for no `AWS_ACCESS_KEY_ID`) or
+`AwsAuth.credentials({ accessKeyId: secret(…), secretAccessKey: secret(…), sessionToken? })`; `AzureAuth.apiKey(secret(…))` or
+`AzureAuth.entraId({ clientId?, tenantId?, clientSecret?, scope?, authorityHost? })` (a service principal, Workload Identity or a managed identity,
+renewed before it expires); `GcpAuth.serviceAccount(secret(…))` / `GcpAuth.workloadIdentity()`. `BedrockEmbeddingsDriver` (Titan v2, Cohere Embed, Nova)
+and `AzureOpenAIEmbeddingsDriver` are their embeddings; an input too long fails the call, nothing is cut.
+Embeddings are a third kind (#1519, `ModelKind.Embeddings`): `OpenAiCompatibleEmbeddingsDriver({ baseUrl, apiKey?, headers?, requestFields?, maxBatchSize?, knownModels? })`,
+`GeminiEmbeddingsDriver({ apiKey, baseUrl?, headers?, maxBatchSize?, knownModels? })` and `VertexGeminiEmbeddingsDriver({ project, location, credentials, tokenUrl?, headers?, maxBatchSize?, knownModels? })`;
+their provider takes `timeout` and no `maxStreamDuration`, has no `fallback`, and is found by the model (the one embeddings provider that serves it,
+`[model.unserved-embedding-model]`). `deps: [Embeddings]` → `embed(model, texts, { dimensions?, taskType?, modelProvider? })`: batches of
+`maxBatchSize`, each request's worst case (one token per UTF-8 byte) checked against the budgets before it is sent, its input tokens priced
+from the table and charged at once (inside a `@Rag`'s `retrieve` / `index` by its pipeline, once); an unpriced model in a priced table is never
+sent (`ConfigError.ModelCost`). `@Rag({ embeddingModel, dimensions })` is checked at assembly (`[rag.invalid-dimensions]`); tests use
+`mockEmbeddings(model, deterministicHashVector(n))`. It is the shorthand of `@Rag({ retrieval: { mode: "dense", dense } })` (#1551; `"hybrid"`
+fuses words and vectors, `rrf` by default): the pipeline embeds the query once — `options.queryVector`, charged under `rag:<name>` — and hands
+an index build `embedDocuments`; a source declares `static capabilities`, and `[rag.unsupported-capability]` refuses what it cannot serve.
 A fallback hop must be of the same kind as its provider (`[model.incompatible-fallback-provider]`),
 and a chain may not loop (`[model-provider.fallback-cycle]`).
 
@@ -608,6 +632,7 @@ export class InvoiceWorkflowFinish {}
 
 ```ts file=src/billing/workflows/invoice/invoice.workflow.ts
 import { Workflow, onStart, toAgent, toFinish, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { WorkflowStartTextDto } from "@agboss/core/dto";
 import { InvoiceAgent } from "../../agents/invoice/invoice.agent.js";
 import { InvoiceDraftDto } from "../../dto/invoice-draft.dto.js";
@@ -617,7 +642,7 @@ import { InvoiceWorkflowStart } from "./invoice.workflow-start.js";
 @Workflow({
   name: "invoice-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(InvoiceWorkflowStart)
       .toAgent(InvoiceAgent)

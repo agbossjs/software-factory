@@ -230,6 +230,7 @@ export class JobSearchWorkflowStart {}
 ```ts file=src/shortlist/workflows/shortlist/shortlist.workflow.ts
 // workflows/shortlist/shortlist.workflow.ts — the paths: one call per line
 import { Workflow, oneOf, onStart, toAgent, toRouter, toFinish, toAction, Ttl } from "@agboss/core";
+import { days } from "@agboss/core/units";
 import { WorkflowStartTextDto } from "@agboss/core/dto";
 import { SaveShortlistAction } from "../../actions/save-shortlist.action.js";
 import { ScreeningAgent } from "../../agents/screening/screening.agent.js";
@@ -248,7 +249,7 @@ import { seconds } from "@agboss/core/units";
   defaults: { actions: { timeout: seconds(30) } },
   name: "shortlist-workflow",
   version: "1.0.0",
-  historyTtl: Ttl.Forever,
+  runTtl: days(7), historyTtl: Ttl.Forever,
   flow: [
     onStart(JobSearchWorkflowStart)
       .toAgent(ScreeningAgent)
