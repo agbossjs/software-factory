@@ -70,7 +70,15 @@ When `eval run` exits `5` (`[eval.regressed]`, `[eval.slice-regressed]`, `[eval.
    - tool argument invariants or preconditions -> `@ToolInterceptor`;
    - deterministic routing or approval checks -> `DecidedBy.Code` `@Router` / `@Arbiter` or `@Action`;
    - hard content bans -> code `@InputGuardrail` / `@OutputGuardrail`.
-4. **Pareto regressions (`[eval.pareto-regressed]`)**: a case still passes but latency, spend,
+4. **Tool spins (#1525)**: a failed case whose run repeated a tool call (>= 3 identical calls or a
+   ping-pong) or kept failing one tool (>= 4 errors in a row) is printed with `agent.tool-spin` and
+   the JSON result's `spinDetected` / `findings` (no argument text). Declare
+   `executionLimits.loopPolicy` on that `@Agent` (reference 03) so the loop reminds the model and fails
+   fast with `LimitError.ToolSpin` before `maxToolCalls` burns the budget; then fix the cause (the
+   tool's refusal guide, a missing sibling tool, the prompt). `agboss check` holds the policy's
+   bounds (`[limits.loop-policy-invalid]`) and `check --against` flags tightening it on a resting
+   agent (`[resume.tightened-limit]`).
+5. **Pareto regressions (`[eval.pareto-regressed]`)**: a case still passes but latency, spend,
    tokens, or retries regressed beyond the suite's Pareto budget or ratchet noise floor. Optimize
    prompt length, tool round-trips, or model tier rather than loosening the baseline (loosening is
    blocked by `[eval.baseline-loosened]` without a time-boxed human waiver via

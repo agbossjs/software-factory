@@ -356,3 +356,15 @@ Once the application is live in production, switch to `agboss-evolve`
 - Multi-suite schema migrations (`eval extract-cases`, `eval migrate-cases`, custodian
   `holdout rotate`) and policy retirement (`eval deprecate`);
 - Model upgrades (`--profile`), baseline rescoring, and prompt diets.
+
+## 10. Period limits, notifications and the model switch (#726)
+
+- **`maxSpendPerPeriod`** (a gate's own, or `eval.maxSpendPerPeriod` for every gate) needs a **`spendStore`** — `{ kind:
+local-disk }` on a persistent runner, `{ kind: s3, bucket: <name> }` where runners share nothing (`AWS_*` from the job's
+  secrets). Without one `gate check` fails with `[gate.period-budget-needs-store]` (exit `7`). Each run reserves what its eval
+  stage may spend before any model call; a re-run of a failed job (`GITHUB_RUN_ATTEMPT`) writes beside the first attempt.
+- **`notify: { channel: github }`** on the `schedule` gate opens one `agboss:drift` issue per regressed suite and comments on it
+  while it is open; give the job `issues: write` and `GITHUB_TOKEN`. An inconclusive run (exit `8`) is never reported.
+- **`model-switch`**: a workflow on pull requests that change `src/config/**` runs `agboss eval shadow-replay … --report
+shadow.json`, then `agboss gate run model-switch --base-profile prod --candidate-profile <new> --shadow-report shadow.json`
+  (Wiki → Eval-Discipline).
