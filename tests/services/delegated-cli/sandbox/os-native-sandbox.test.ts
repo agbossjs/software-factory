@@ -527,6 +527,10 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
         timeoutMs: 60_000,
         clock,
         ...(prepared.launch.onSpawn === undefined ? {} : { onSpawn: prepared.launch.onSpawn }),
+        // Linux: the seccomp program bwrap reads from fd 3
+        ...(prepared.launch.inheritedFiles === undefined
+          ? {}
+          : { inheritedFiles: prepared.launch.inheritedFiles }),
       });
       expect(run.exitCode, run.stderr).toBe(0);
     } finally {
@@ -536,15 +540,19 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
       visibleListener.close();
       if (visibleOutside !== "") rmSync(visibleOutside, { force: true });
     }
+    // on either platform nothing the run wrote outside the worktree is on the host
     expect(existsSync(join(home, "outside.txt"))).toBe(false);
     // teardown killed the daemon the run left behind
     const daemon = Number(readFileSync(join(worktree, "daemon.pid"), "utf8"));
     expect(() => process.kill(daemon, 0)).toThrow();
     expect(readFileSync(join(worktree, ".git"), "utf8")).toBe("gitdir: /nowhere\n");
-    return JSON.parse(readFileSync(join(worktree, "probe.json"), "utf8")) as Record<
+    const result = JSON.parse(readFileSync(join(worktree, "probe.json"), "utf8")) as Record<
       string,
       unknown
     >;
+    // Seatbelt refuses the write; bwrap's HOME is an empty tmpfs, where it lands and dies with the run
+    if (LIVE === "darwin") expect(result["wroteOutside"]).toBe(false);
+    return result;
   }
 
   it("a vendor session: HOME hidden, the worktree writable, .git and the rest not, its model through the proxy only, no credential", async () => {
@@ -556,7 +564,6 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
       readTmp: false,
       wroteWorktree: true,
       wroteDotGit: false,
-      wroteOutside: false,
       wroteHome: true,
       claudeConfigDir: null,
       hardLinkHidden: false,
@@ -640,7 +647,6 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
       readTmp: false,
       wroteWorktree: true,
       wroteDotGit: false,
-      wroteOutside: false,
       credential: null,
       baseUrl: null,
       network: false,

@@ -1,8 +1,9 @@
-import { lstat, readdir, realpath, rename } from "node:fs/promises";
+import { lstat, open, readdir, realpath, rename, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { InvalidTargetError, WorktreeGoneError } from "../../errors/factory-errors.js";
 import {
   deleteQuarantine,
+  DIRECTORY,
   makeQuarantine,
   refuseLive,
   renameUnlocking,
@@ -55,6 +56,14 @@ export async function nestedGitEntries(worktreePath: string): Promise<readonly N
   return found.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
+/**
+ * A handle on the directory at `path`, `undefined` for a link, a file or a locked directory. While
+ * it is open the inode cannot be freed: another directory put in its place has another number
+ * (ext4 gives a freed number to the next one made, and dev + ino alone would then match).
+ */
+const pinned = (path: string): Promise<FileHandle | undefined> =>
+  open(path, DIRECTORY).catch(() => undefined);
+
 /** A test's hooks into the walk (a change simulated at the worst moment). */
 export interface NestedGitHooks {
   readonly beforeDescent?: (dir: string) => void;
@@ -97,8 +106,9 @@ export async function removeNestedGitEntries(
       const path = join(dir, entry.name);
       if (entry.name.toLowerCase() === ".git") {
         if (dir === held) continue;
+        const pin = await pinned(path);
         try {
-          const looked = await lstat(path);
+          const looked = await (pin === undefined ? lstat(path) : pin.stat());
           if (!(await unchanged())) throw new Error(`${dir} changed`);
           const flat = join(quarantine, `entry-${String(moved)}`);
           moved += 1;
@@ -110,6 +120,8 @@ export async function removeNestedGitEntries(
           }
         } catch (error) {
           throw keep(error instanceof Error ? error.message : String(error));
+        } finally {
+          await pin?.close();
         }
         continue;
       }

@@ -78,7 +78,8 @@ export async function makeQuarantine(near: string): Promise<string> {
   return realpath(await mkdtemp(join(near, ".sf-removing-")));
 }
 
-const DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+/** Opens a directory, never through a link. */
+export const DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
 /**
  * `rename`, and when the entry was locked against it (`chmod 000` or `555`: moving a directory
