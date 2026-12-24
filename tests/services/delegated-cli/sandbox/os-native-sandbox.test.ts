@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { randomInt } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
@@ -542,9 +544,11 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
     }
     // on either platform nothing the run wrote outside the worktree is on the host
     expect(existsSync(join(home, "outside.txt"))).toBe(false);
-    // teardown killed the daemon the run left behind
+    // teardown killed the daemon the run left behind (on Linux the pid is the sandbox's own, which
+    // names nothing here: "a leftover daemon on Linux" below looks for the process itself)
     const daemon = Number(readFileSync(join(worktree, "daemon.pid"), "utf8"));
-    expect(() => process.kill(daemon, 0)).toThrow();
+    expect(daemon).toBeGreaterThan(0);
+    if (LIVE === "darwin") expect(() => process.kill(daemon, 0)).toThrow();
     expect(readFileSync(join(worktree, ".git"), "utf8")).toBe("gitdir: /nowhere\n");
     const result = JSON.parse(readFileSync(join(worktree, "probe.json"), "utf8")) as Record<
       string,
@@ -655,4 +659,100 @@ describe.skipIf(LIVE === undefined)(`OsNativeSandbox for real (${String(LIVE)})`
       swappedWorktree: false,
     });
   });
+});
+
+/** Leaves `/bin/sleep <seconds>` behind in a session of its own, and exits. */
+const LEAVES_DAEMON = String.raw`
+const daemon = require("node:child_process").spawn("/bin/sleep", [process.argv[1]], { detached: true, stdio: "ignore" });
+daemon.unref();
+require("node:fs").writeFileSync("daemon.pid", String(daemon.pid));
+`;
+
+/** The host's own pids of `/bin/sleep <seconds>`: the exact command line, as the host sees it. */
+const sleepersOf = (seconds: string): number[] =>
+  execFileSync("ps", ["-A", "-ww", "-o", "pid=", "-o", "args="], { encoding: "utf8" })
+    .split("\n")
+    .map((line) => /^\s*(\d+)\s+(.*?)\s*$/u.exec(line))
+    .filter((match) => match?.[2] === `/bin/sleep ${seconds}`)
+    .map((match) => Number(match?.[1]));
+
+/** `bwrap`'s arguments without the PID namespace (and its own `/proc`, which needs one). */
+const withoutPidNamespace = (args: readonly string[]): string[] => {
+  const proc = args.indexOf("--proc");
+  expect(args).toContain("--unshare-pid");
+  expect(args[proc + 1]).toBe("/proc");
+  return args.filter(
+    (arg, index) => arg !== "--unshare-pid" && index !== proc && index !== proc + 1,
+  );
+};
+
+describe.skipIf(LIVE !== "linux")("a leftover daemon on Linux", () => {
+  /** Runs `LEAVES_DAEMON` under the sandbox; gives the argument its daemon is found by. */
+  async function leaveDaemon(
+    vendor: DelegatedCliKind | undefined,
+    argsOf: (args: readonly string[]) => readonly string[] = (args) => args,
+  ): Promise<string> {
+    const seconds = `120.${String(randomInt(1_000_000_000, 2_000_000_000))}`;
+    const home = scratchDir("sf-home-");
+    const worktree = join(home, "work", "exec-1");
+    mkdirSync(worktree, { recursive: true });
+    writeFileSync(join(worktree, ".git"), "gitdir: /nowhere\n");
+    const clock = new RealClock();
+    const env = { PATH: process.env["PATH"] ?? "", HOME: home };
+    const sandbox = new OsNativeSandbox({
+      run: hostSandboxCommand(clock),
+      clock,
+      source: { ...env, ANTHROPIC_API_KEY: "sk-test-only" },
+    });
+    const prepared = await sandbox.prepare(
+      {
+        command: process.execPath,
+        args: ["-e", LEAVES_DAEMON, seconds],
+        stdin: "",
+        cwd: worktree,
+        env,
+      },
+      {
+        worktreePath: worktree,
+        imageCommand: ["node"],
+        ...(vendor === undefined ? {} : { vendor }),
+      },
+    );
+    try {
+      const run = await runBounded(prepared.launch.command, argsOf(prepared.launch.args), {
+        cwd: worktree,
+        env: prepared.launch.env,
+        timeoutMs: 60_000,
+        clock,
+        inheritedFiles: prepared.launch.inheritedFiles ?? [],
+      });
+      expect(run.exitCode, run.stderr).toBe(0);
+    } finally {
+      await prepared.teardown();
+    }
+    // it was started: the pid is there only once /bin/sleep runs
+    expect(Number(readFileSync(join(worktree, "daemon.pid"), "utf8"))).toBeGreaterThan(0);
+    return seconds;
+  }
+
+  it.each([
+    ["a vendor session", DelegatedCliKind.Claude],
+    ["the target's own code", undefined],
+  ])(
+    "%s: it dies with the run's PID namespace; without one it is found alive",
+    async (_name, vendor) => {
+      // the control: the same sandbox but for the PID namespace, whose daemon must outlive its run
+      const control = await leaveDaemon(undefined, withoutPidNamespace);
+      try {
+        expect(sleepersOf(control)).toHaveLength(1);
+        const contained = await leaveDaemon(vendor);
+        // the kernel ends the namespace as bwrap exits, not before: gone soon, never "in the end"
+        await expect.poll(() => sleepersOf(contained), { timeout: 5_000 }).toEqual([]);
+        // the older one, left without a namespace, is still there: a survivor would have been seen
+        expect(sleepersOf(control)).toHaveLength(1);
+      } finally {
+        for (const pid of sleepersOf(control)) process.kill(pid, "SIGKILL");
+      }
+    },
+  );
 });
