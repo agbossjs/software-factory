@@ -27,7 +27,7 @@ export interface ProjectRun {
  * had is a `FactorySandboxUnavailableError`, never a host run.
  */
 export async function runProjectCode(
-  profile: Pick<FactoryProfile, "isolation">,
+  profile: Pick<FactoryProfile, "isolation" | "container">,
   run: ProjectRun,
   clock: Clock,
 ): Promise<BoundedRun> {
@@ -36,7 +36,7 @@ export async function runProjectCode(
   if (inside.startsWith("..") || isAbsolute(inside)) {
     throw new InvalidTargetError(`"${cwd}" is not inside the worktree ${worktreePath}`);
   }
-  const sandbox = sandboxFor(profile);
+  const sandbox = sandboxFor(profile, { clock, source: process.env });
   await sandbox.ensureAvailable();
   // the worktree comes from the execution, never from what is on disk: a .git a session planted
   // further down must not decide what a sandbox mounts

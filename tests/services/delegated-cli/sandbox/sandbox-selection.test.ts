@@ -1,7 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { DelegatedCliKind, IsolationMode } from "../../../../src/config/factory-config.js";
+import {
+  ContainerEgress,
+  DEFAULT_PROXY_IMAGE,
+  DelegatedCliKind,
+  IsolationMode,
+} from "../../../../src/config/factory-config.js";
+import { OciContainerSandbox } from "../../../../src/services/delegated-cli/sandbox/oci-container-sandbox.js";
 import { FactorySandboxUnavailableError } from "../../../../src/errors/factory-errors.js";
 import {
   HostPostCheckSandbox,
@@ -18,10 +24,11 @@ import { harnessProfile } from "../../../support/harness-profile.js";
 import { RealClock, testSettings } from "../../../support/settings.js";
 
 const finished = claudeStream(exitReportText("done"));
+const DEPS = { clock: new RealClock(), source: { PATH: "/usr/bin:/bin" } };
 
 describe("the sandbox of a mode is that mode's, or none", () => {
   it("host-post-check runs the launch as it is and has nothing to tear down", async () => {
-    const backend = sandboxFor({ isolation: IsolationMode.HostPostCheck });
+    const backend = sandboxFor({ isolation: IsolationMode.HostPostCheck }, DEPS);
     expect(backend).toBeInstanceOf(HostPostCheckSandbox);
     await backend.ensureAvailable();
     const launch = {
@@ -40,10 +47,26 @@ describe("the sandbox of a mode is that mode's, or none", () => {
     await sandboxed.teardown();
   });
 
+  it("container with its settings is the OCI container backend", () => {
+    expect(
+      sandboxFor(
+        {
+          isolation: IsolationMode.Container,
+          container: {
+            image: "x",
+            egress: ContainerEgress.None,
+            proxyImage: DEFAULT_PROXY_IMAGE,
+          },
+        },
+        DEPS,
+      ),
+    ).toBeInstanceOf(OciContainerSandbox);
+  });
+
   it.each([IsolationMode.Container, IsolationMode.OsSandbox])(
     "%s without a backend fails closed, never another mode",
     (mode) => {
-      expect(() => sandboxFor({ isolation: mode })).toThrow(FactorySandboxUnavailableError);
+      expect(() => sandboxFor({ isolation: mode }, DEPS)).toThrow(FactorySandboxUnavailableError);
     },
   );
 });

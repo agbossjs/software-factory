@@ -1,6 +1,11 @@
 # Gemini on Google's metered API (GEMINI_API_KEY).
 name: gemini-api
 concurrency: serial-per-repo
+# The target's code (agboss check, npm test) runs in a container with no network and no
+# credential: build the image from docker/cli-sandbox. isolation: host-post-check runs it on the
+# host instead (local development only).
+isolation: container
+container: { image: "software-factory-cli:local", egress: none }
 roles:
   planner:
     { mode: controlled-api, model: gemini-3-pro, maxUsd: 3, maxTokens: 200000, timeoutSeconds: 900 }

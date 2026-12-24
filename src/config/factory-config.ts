@@ -27,6 +27,48 @@ export enum IsolationMode {
   HostPostCheck = "host-post-check",
 }
 
+/** How a session container reaches the network. */
+export enum ContainerEgress {
+  /**
+   * Through the model proxy in a container of its own: the session container sits on an internal
+   * network with no route out and knows only the proxy and a run token; the proxy holds the
+   * vendor's credential and serves the model endpoints only. The default.
+   */
+  Proxy = "proxy",
+  /** No network at all (`--network=none`): for tests and offline runs. */
+  None = "none",
+}
+
+/** The OCI runtimes `IsolationMode.Container` can drive. */
+export enum ContainerRuntime {
+  Docker = "docker",
+  Podman = "podman",
+}
+
+/** The settings of `IsolationMode.Container` (the profile's `container:` mapping). */
+export interface ContainerSettings {
+  /** The runtime; default the first of `docker`, `podman` found on `PATH`. */
+  readonly runtime?: ContainerRuntime;
+  /** The image the vendor CLI runs in: it must hold the CLI under its own name (`claude`, `codex`, `agy`). */
+  readonly image: string;
+  readonly egress: ContainerEgress;
+  /** The image the model proxy runs on (a stock Node image, pinned by digest). */
+  readonly proxyImage: string;
+  /**
+   * The proxy container's memory limit (`docker run --memory`), default DEFAULT_PROXY_MEMORY: above
+   * the proxy's own byte budget for bodies in flight (64 MiB, each held a few times while it is
+   * checked), so a session's requests cannot exhaust it.
+   */
+  readonly proxyMemory?: string;
+}
+
+/** The proxy container's memory limit when the profile names none. */
+export const DEFAULT_PROXY_MEMORY = "512m";
+
+/** The proxy's image when the profile names none. */
+export const DEFAULT_PROXY_IMAGE =
+  "node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f";
+
 /** How the factory spreads parallel work over one repository. */
 export enum ConcurrencyStrategy {
   SerialPerRepo = "serial-per-repo",
@@ -72,6 +114,8 @@ export interface FactoryProfile {
   readonly concurrency: ConcurrencyStrategy;
   /** Where every delegated session of this profile runs; default `IsolationMode.Container`. */
   readonly isolation: IsolationMode;
+  /** The container's settings; present exactly when `isolation` is `IsolationMode.Container`. */
+  readonly container?: ContainerSettings;
   readonly roles: Readonly<Record<FactoryRole, RoleConfig>>;
 }
 

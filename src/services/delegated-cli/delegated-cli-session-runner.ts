@@ -106,7 +106,8 @@ function digestOf(
   effect: "writes-external",
 })
 @AllowAmbientEffects({
-  reason: "spawns the vendor CLI as a child process group and reads its stdout",
+  reason:
+    "spawns the vendor CLI (inside its sandbox: a container or the OS sandbox) as a child process group and reads its stdout",
 })
 export class DelegatedCliSessionRunner {
   constructor(
@@ -129,7 +130,7 @@ export class DelegatedCliSessionRunner {
         `the profile now says isolation "${profile.isolation}": the execution was resolved under another one`,
       );
     }
-    const sandbox = sandboxFor(profile);
+    const sandbox = sandboxFor(profile, { clock: this.clock, source: process.env });
     await sandbox.ensureAvailable();
     if (sandbox.mode === IsolationMode.HostPostCheck) {
       this.logger.write({

@@ -1,10 +1,11 @@
-import { Clock, Injectable, Logger, LogLevel } from "@agboss/core";
+import { AllowAmbientEffects, Clock, Injectable, Logger, LogLevel } from "@agboss/core";
 import { IsolationMode } from "../../config/factory-config.js";
 import { VENDOR_TERMS_URLS, usesSubscriptionCli } from "../../config/validate-profile.js";
 import { UNISOLATED_HOST_MODE } from "../delegated-cli/sandbox/host-post-check-sandbox.js";
 import { sandboxFor } from "../delegated-cli/sandbox/sandbox-for.js";
 import { GitWorktreeWritePort } from "../git/git-worktree.ports.js";
 import { FactoryProfileService } from "./factory-profile.service.js";
+import { refuseUnfrontedVendors } from "./sandbox-vendors.js";
 
 /**
  * The profile is read and checked when the application starts, not at the first call: an invalid
@@ -19,6 +20,9 @@ import { FactoryProfileService } from "./factory-profile.service.js";
   effect: "writes-idempotent",
   reason:
     "removes the quarantines earlier removals of worktrees kept: removing what is already gone does nothing",
+})
+@AllowAmbientEffects({
+  reason: "asks the sandbox program (docker / podman, bwrap, sandbox-exec) whether it works here",
 })
 export class FactoryStartupService {
   constructor(
@@ -41,7 +45,8 @@ export class FactoryStartupService {
     }
     const profile = await this.profiles.current();
     // every run of the target's code (a session, agboss check, npm test) goes through the sandbox
-    await sandboxFor(profile).ensureAvailable();
+    await sandboxFor(profile, { clock: this.clock, source: process.env }).ensureAvailable();
+    refuseUnfrontedVendors(profile, process.env);
     if (profile.isolation === IsolationMode.HostPostCheck) {
       this.logger.write({
         level: LogLevel.Warn,

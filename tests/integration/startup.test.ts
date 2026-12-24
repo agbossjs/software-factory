@@ -25,13 +25,15 @@ function envWith(text: string) {
 
 describe("the factory refuses to start on a bad profile", () => {
   const unacknowledged = testWith(SoftwareFactoryApplication, {
-    env: envWith(profile("acknowledgeVendorTermsRisk: false")),
+    env: envWith(profile("acknowledgeVendorTermsRisk: false\nisolation: host-post-check")),
   });
   unacknowledged("a subscription CLI without acknowledgeVendorTermsRisk: true", async ({ app }) => {
     await expect(app.ready()).rejects.toThrow(/acknowledgeVendorTermsRisk/u);
   });
 
-  const missingFlag = testWith(SoftwareFactoryApplication, { env: envWith(profile("")) });
+  const missingFlag = testWith(SoftwareFactoryApplication, {
+    env: envWith(profile("isolation: host-post-check")),
+  });
   missingFlag("a subscription CLI with the flag left out", async ({ app }) => {
     await expect(app.ready()).rejects.toThrow(/acknowledgeVendorTermsRisk/u);
   });
@@ -64,13 +66,26 @@ describe("the factory refuses to start without the isolation its profile asks fo
     await expect(app.ready()).rejects.toThrow(/isolation must be one of/u);
   });
 
-  // a profile that says nothing gets the default, Container; with no backend for it the start
-  // fails closed instead of running the sessions on the host
+  // a profile that says nothing gets the default, Container: without an image it does not start
   const defaulted = testWith(SoftwareFactoryApplication, {
     env: envWith(profile("acknowledgeVendorTermsRisk: true")),
   });
-  defaulted(
-    "the default container isolation, unavailable, is never downgraded",
+  defaulted("the default container isolation needs its image", async ({ app }) => {
+    await expect(app.ready()).rejects.toThrow(
+      /container must be a mapping with at least an image/u,
+    );
+  });
+
+  // podman (never asked here: the refusal comes first) cannot isolate the proxy's network gateway
+  const unsupported = testWith(SoftwareFactoryApplication, {
+    env: envWith(
+      profile(
+        "acknowledgeVendorTermsRisk: true\ncontainer: { image: factory-cli:test, runtime: podman }",
+      ),
+    ),
+  });
+  unsupported(
+    "a container engine that cannot isolate the egress is refused, never downgraded",
     async ({ app }) => {
       await expect(app.ready()).rejects.toThrow(/isolation "container" is not available/u);
     },
