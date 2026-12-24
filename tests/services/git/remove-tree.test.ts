@@ -110,6 +110,16 @@ describe.skipIf(process.platform !== "darwin")("the macOS removal for real (sand
     expect(readdirSync(canary)).toEqual(["keep.txt"]);
     expect(readdirSync(base)).toEqual([]);
   });
+
+  it("a file a session made immutable (chflags uchg) still goes", async () => {
+    const base = scratchDir("sf-rm-");
+    const root = join(base, "worktree");
+    mkdirSync(join(root, "a"), { recursive: true });
+    writeFileSync(join(root, "a/locked.txt"), "x");
+    execFileSync("/usr/bin/chflags", ["uchg", join(root, "a/locked.txt")]);
+    await removeTree(root);
+    expect(readdirSync(base)).toEqual([]);
+  });
 });
 
 describe("the live marker of a run", () => {
@@ -127,15 +137,5 @@ describe("the live marker of a run", () => {
       withLiveMarker(root, () => Promise.reject(new Error("teardown failed"))),
     ).rejects.toThrow("teardown failed");
     expect(existsSync(liveMarkerOf(root))).toBe(true);
-  });
-
-  it("a file a session made immutable (chflags uchg) still goes", async () => {
-    const base = scratchDir("sf-rm-");
-    const root = join(base, "worktree");
-    mkdirSync(join(root, "a"), { recursive: true });
-    writeFileSync(join(root, "a/locked.txt"), "x");
-    execFileSync("/usr/bin/chflags", ["uchg", join(root, "a/locked.txt")]);
-    await removeTree(root);
-    expect(readdirSync(base)).toEqual([]);
   });
 });

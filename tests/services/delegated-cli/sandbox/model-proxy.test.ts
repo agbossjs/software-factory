@@ -316,6 +316,8 @@ describe("the model proxy as a server", () => {
       path: "/v1/messages",
       headers,
     });
+    // destroyed below, unanswered: the client then reports "socket hang up"
+    held.on("error", () => undefined);
     held.write("x".repeat(80));
     await new Promise((resolve) => setTimeout(resolve, 200));
     const second = await call(port, "POST", "/v1/messages", headers, "y".repeat(80));
