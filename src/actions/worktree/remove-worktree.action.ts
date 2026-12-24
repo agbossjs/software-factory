@@ -1,5 +1,5 @@
 import { Action, Idempotency, type ActionHandler, type InputOf } from "@agboss/core";
-import { seconds } from "@agboss/core/units";
+import { minutes } from "@agboss/core/units";
 import { FactoryExecutionContext } from "../../contexts/factory-execution.context.js";
 import { CodingTaskDto } from "../../dto/coding-task.dto.js";
 import { GitWorktreeWritePort } from "../../services/git/git-worktree.ports.js";
@@ -12,7 +12,8 @@ import { GitWorktreeWritePort } from "../../services/git/git-worktree.ports.js";
   name: "remove-worktree-action",
   description: "Removes the execution's git worktree, its branch and its stale refs",
   effect: "idempotent",
-  timeout: seconds(120),
+  // longer than what it waits on: the sandboxed removal (up to 5 minutes per command)
+  timeout: minutes(20),
   input: { task: CodingTaskDto },
   deps: [GitWorktreeWritePort, FactoryExecutionContext, Idempotency],
 })

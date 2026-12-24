@@ -8,33 +8,49 @@ import {
   type InferEnv,
 } from "@agboss/core";
 import { ms } from "@agboss/core/units";
-import { DelegatedCliKind } from "../../config/factory-config.js";
+import { DelegatedCliKind, IsolationMode } from "../../config/factory-config.js";
 import type { ExitReportDto } from "../../dto/exit-report.dto.js";
 import type { SessionDigestDto, TerminatedReason } from "../../dto/session-digest.dto.js";
 import { factoryEnv } from "../../environments/factory.env.js";
 import {
   BoundaryViolationError,
   ContainmentError,
+  FactorySandboxUnavailableError,
   SessionTerminatedError,
 } from "../../errors/factory-errors.js";
 import { AgbossCliReadPort } from "../agboss-cli/agboss-cli.ports.js";
 import { GitWorktreeReadPort, GitWorktreeWritePort } from "../git/git-worktree.ports.js";
 import { HeavySlotService } from "../heavy-slot/heavy-slot.service.js";
+import { FactoryProfileService } from "../profile/factory-profile.service.js";
 import type { BoundaryPolicy } from "../workspace/boundary-policy.js";
 import { openHolders } from "../process/open-holders.js";
 import { launchOf } from "./cli-launch.js";
 import { extractExitReport } from "./exit-report.js";
 import { buildSessionPrompt } from "./prompt.js";
 import type { SessionLimits } from "./session-meter.js";
+import { UNISOLATED_HOST_MODE } from "./sandbox/host-post-check-sandbox.js";
+import { sandboxFor } from "./sandbox/sandbox-for.js";
 import { runSession, type SessionOutcome } from "./spawn-session.js";
 import { parserFor } from "./stream-parsers/index.js";
-import { insideOf, WorkspaceBoundaryGuard, writesOutside } from "./workspace-boundary-guard.js";
+import { withLiveMarker } from "../git/remove-tree.js";
+import {
+  insideOf,
+  WorkspaceBoundaryGuard,
+  writesOutside,
+  type WorkspaceSnapshot,
+} from "./workspace-boundary-guard.js";
 
 export interface DelegatedSessionRequest {
   readonly cli: DelegatedCliKind;
   readonly model: string | undefined;
+  /** Where the session runs; a mode that cannot be had here refuses the session, never downgrades. */
+  readonly isolation: IsolationMode;
   readonly task: string;
   readonly worktreePath: string;
+  /** The gitdir the factory recorded for the worktree: every git command names it. */
+  readonly gitDir: string;
+  /** The worktree's git metadata digest recorded when it was made: the snapshot must match it. */
+  readonly metadataDigest: string;
   readonly policy: BoundaryPolicy;
   readonly limits: SessionLimits;
   readonly signal: AbortSignal;
@@ -82,6 +98,7 @@ function digestOf(
     GitWorktreeWritePort,
     AgbossCliReadPort,
     HeavySlotService,
+    FactoryProfileService,
     Clock,
     Logger,
     factoryEnv,
@@ -97,14 +114,41 @@ export class DelegatedCliSessionRunner {
     private readonly gitWrites: GitWorktreeWritePort,
     private readonly agboss: AgbossCliReadPort,
     private readonly slots: HeavySlotService,
+    private readonly profiles: FactoryProfileService,
     private readonly clock: Clock,
     private readonly logger: Logger,
     private readonly settings: InferEnv<typeof factoryEnv>,
   ) {}
 
   async run(request: DelegatedSessionRequest): Promise<DelegatedSessionResult> {
-    const guard = new WorkspaceBoundaryGuard(this.gitReads, this.gitWrites, request.policy);
-    const snapshot = await guard.snapshot(request.worktreePath);
+    // before anything is touched: no sandbox, no session
+    const profile = await this.profiles.current();
+    if (profile.isolation !== request.isolation) {
+      throw new FactorySandboxUnavailableError(
+        request.isolation,
+        `the profile now says isolation "${profile.isolation}": the execution was resolved under another one`,
+      );
+    }
+    const sandbox = sandboxFor(profile);
+    await sandbox.ensureAvailable();
+    if (sandbox.mode === IsolationMode.HostPostCheck) {
+      this.logger.write({
+        level: LogLevel.Warn,
+        code: UNISOLATED_HOST_MODE,
+        message: `[${UNISOLATED_HOST_MODE}] the ${request.cli} session runs on the host with no sandbox: it can read what this user can read; only the post-run check guards the worktree`,
+        time: this.clock.now(),
+      });
+    }
+    const guard = new WorkspaceBoundaryGuard(
+      this.gitReads,
+      this.gitWrites,
+      request.policy,
+      process.platform === "darwin" && sandbox.mode === IsolationMode.OsSandbox,
+    );
+    const snapshot = await guard.snapshot(
+      { worktreePath: request.worktreePath, gitDir: request.gitDir },
+      request.metadataDigest,
+    );
     const launch = launchOf(
       {
         cli: request.cli,
@@ -119,14 +163,30 @@ export class DelegatedCliSessionRunner {
       },
       process.env,
     );
-    const outcome = await runSession(
-      launch,
-      parserFor(request.cli),
-      request.limits,
-      this.clock,
-      request.signal,
-    );
-    await this.#contain(request.worktreePath);
+    // marked live until the sandbox proved the run over (teardown confirmed, nothing left holding
+    // the worktree): until then no removal touches the tree
+    const outcome = await withLiveMarker(request.worktreePath, async () => {
+      const sandboxed = await sandbox.prepare(launch, {
+        worktreePath: request.worktreePath,
+        vendor: request.cli,
+        imageCommand: [request.cli],
+        ...(request.model === undefined ? {} : { model: request.model }),
+      });
+      let ran: SessionOutcome;
+      try {
+        ran = await runSession(
+          sandboxed.launch,
+          parserFor(request.cli),
+          request.limits,
+          this.clock,
+          request.signal,
+        );
+      } finally {
+        await sandboxed.teardown();
+      }
+      await this.#contain(request.worktreePath);
+      return ran;
+    });
     const inspection = await guard.inspect(snapshot);
     const outside = writesOutside(request.worktreePath, outcome.meter.touched);
     const touched = [
@@ -148,9 +208,10 @@ export class DelegatedCliSessionRunner {
 
     const bad = [...inspection.violations, ...outside];
     if (bad.length > 0) {
-      // tampered git metadata cannot be reverted with git: the worktree is lost and its undo removes it
-      if (!inspection.tampered) await guard.revert(snapshot);
-      throw new BoundaryViolationError(bad, finish("boundary-violation"));
+      // tampered git metadata cannot be reverted with git: the worktree is discarded without git
+      const refusal = new BoundaryViolationError(bad, finish("boundary-violation"));
+      await this.#undo(guard, snapshot, inspection.tampered, refusal);
+      throw refusal;
     }
     if (outcome.cancelled) {
       await guard.revert(snapshot);
@@ -170,16 +231,35 @@ export class DelegatedCliSessionRunner {
     }
     const digest = finish("completed");
     const check = await this.slots.withSlot(request.signal, () =>
-      this.agboss.checkJson(join(request.worktreePath, request.policy.subPath)),
+      this.agboss.checkJson({
+        worktreePath: request.worktreePath,
+        cwd: join(request.worktreePath, request.policy.subPath),
+      }),
     );
     // the check ran the project's code, and a process the session left may still be writing: look again
     await this.#contain(request.worktreePath);
     const after = await guard.inspect(snapshot);
     if (after.violations.length > 0) {
-      if (!after.tampered) await guard.revert(snapshot);
-      throw new BoundaryViolationError(after.violations, finish("boundary-violation"));
+      const refusal = new BoundaryViolationError(after.violations, finish("boundary-violation"));
+      await this.#undo(guard, snapshot, after.tampered, refusal);
+      throw refusal;
     }
     return { digest, report, postCheck: { exitCode: check.exitCode, ok: check.exitCode === 0 } };
+  }
+
+  /** Reverts a worktree, or discards one whose git metadata cannot be trusted; a failure is the refusal's cause. */
+  async #undo(
+    guard: WorkspaceBoundaryGuard,
+    snapshot: WorkspaceSnapshot,
+    tampered: boolean,
+    refusal: BoundaryViolationError,
+  ): Promise<void> {
+    try {
+      if (tampered) await guard.discard(snapshot);
+      else await guard.revert(snapshot);
+    } catch (cleanup) {
+      Object.assign(refusal, { cause: cleanup });
+    }
   }
 
   /**

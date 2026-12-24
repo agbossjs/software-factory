@@ -10,13 +10,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InvalidTargetError } from "../../../src/errors/factory-errors.js";
 import {
   changedBetween,
   framed,
   gitMetadataDigest,
+  repositoryDirsOf,
   signatureOf,
 } from "../../../src/services/git/git-integrity.js";
 import { runGit, sanitizedGitEnv } from "../../../src/services/git/run-git.js";
@@ -71,6 +72,9 @@ describe("the git config is read as git parses it", () => {
     ["an editor", "[core]\n\teditor = x\n"],
     ["a config git cannot parse", "[core\n\tbroken\n"],
     ["a key with a tab before the equals sign", "[core]\n\tattributesFile\t=\t/tmp/a\n"],
+    ["a section named like a prototype property", '[constructor "x"]\n\turl = y\n'],
+    ["a section named __proto__", '[__proto__ "x"]\n\turl = y\n'],
+    ["a section named toString", '[toString "x"]\n\tmerge = y\n'],
     ["core.worktree", "[core]\n\tworktree = /elsewhere\n"],
     ["a remote vcs helper", '[remote "origin"]\n\tvcs = evil\n'],
     ["an interactive diff filter", "[interactive]\n\tdiffFilter = touch /tmp/p\n"],
@@ -91,7 +95,7 @@ describe("the git config is read as git parses it", () => {
         '[remote "origin"]\n\turl = https://example.test/r.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n' +
         '[branch "feat.x"]\n\tmerge = refs/heads/feat.x\n[extensions]\n\tworktreeConfig = true\n',
     );
-    expect(digest).toMatch(/^[0-9a-f]{64}$/u);
+    expect(digest).toMatch(/^[^\n]+\t[0-9a-f]{64}(?:\n[^\n]+\t[0-9a-f]{64})+$/u);
   });
 
   it("takes the config of a linked worktree (common config and config.worktree)", async () => {
@@ -102,7 +106,9 @@ describe("the git config is read as git parses it", () => {
       join(repo.root, ".git/worktrees/w1/config.worktree"),
       "[core]\n\tautocrlf = false\n",
     );
-    expect(await gitMetadataDigest(linked)).toMatch(/^[0-9a-f]{64}$/u);
+    expect(await gitMetadataDigest(linked)).toMatch(
+      /^[^\n]+\t[0-9a-f]{64}(?:\n[^\n]+\t[0-9a-f]{64})+$/u,
+    );
   });
 
   it("refuses a config that is a symbolic link", async () => {
@@ -237,8 +243,53 @@ describe("what else steers the objects git shows is in the digest", () => {
     ).toBe(false);
   });
 
-  it("git runs with no replace objects and no grafts", () => {
+  it("a repository is resolved once and must be a real one", async () => {
+    const repo = standaloneRepo();
+    expect((await repositoryDirsOf(repo.root)).gitDir).toBe(join(repo.root, ".git"));
+    // a pointer of more than one line
+    const twoLines = scratchDir("sf-ptr-");
+    writeFileSync(
+      join(twoLines, ".git"),
+      `gitdir: ${join(repo.root, ".git")}\ngitdir: /elsewhere\n`,
+    );
+    await expect(repositoryDirsOf(twoLines)).rejects.toBeInstanceOf(InvalidTargetError);
+    // a pointer to a directory that is no repository (no HEAD, objects, refs)
+    const fake = scratchDir("sf-fakegit-");
+    writeFileSync(join(fake, "config"), "[core]\n\tbare = true\n");
+    const pointing = scratchDir("sf-ptr-");
+    writeFileSync(join(pointing, ".git"), `gitdir: ${fake}\n`);
+    await expect(repositoryDirsOf(pointing)).rejects.toBeInstanceOf(InvalidTargetError);
+    // a repository with no config
+    const noConfig = standaloneRepo();
+    rmSync(join(noConfig.root, ".git/config"));
+    await expect(repositoryDirsOf(noConfig.root)).rejects.toBeInstanceOf(InvalidTargetError);
+    // a relative path: git would resolve it against another directory than the check did
+    await expect(repositoryDirsOf(relative(process.cwd(), repo.root))).rejects.toBeInstanceOf(
+      InvalidTargetError,
+    );
+    // every directory it gives is absolute
+    const dirs = await repositoryDirsOf(repo.root);
+    expect(isAbsolute(dirs.gitDir) && isAbsolute(dirs.commonDir)).toBe(true);
+    // a link in place of .git
+    const linked = scratchDir("sf-ptr-");
+    symlinkSync(join(repo.root, ".git"), join(linked, ".git"));
+    await expect(repositoryDirsOf(linked)).rejects.toBeInstanceOf(InvalidTargetError);
+  });
+
+  it("a worktree with no .git at all is refused, not a crash", async () => {
+    await expect(gitMetadataDigest(scratchDir("sf-nogit-"))).rejects.toBeInstanceOf(
+      InvalidTargetError,
+    );
+  });
+
+  it("git runs with no replace objects, no grafts, no lazy fetch", () => {
     const env = sanitizedGitEnv({ PATH: "/usr/bin" });
+    expect(env["GIT_NO_LAZY_FETCH"]).toBe("1");
+    expect(env).toMatchObject({
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "safe.bareRepository",
+      GIT_CONFIG_VALUE_0: "explicit",
+    });
     expect(env["GIT_NO_REPLACE_OBJECTS"]).toBe("1");
     expect(env["GIT_GRAFT_FILE"]).toBe("/dev/null");
   });
@@ -251,11 +302,22 @@ describe("the signature of ignored files", () => {
     symlinkSync(join(dir, "real.txt"), join(dir, "link.txt"));
     execFileSync("mkfifo", [join(dir, "pipe")]);
     const signature = await signatureOf(dir, ["real.txt", "link.txt", "pipe", "missing"]);
-    expect(signature["link.txt"]).toBe("symlink");
+    expect(signature["link.txt"]).toMatch(/^symlink:/u);
     expect(signature["pipe"]).toMatch(/^fifo:/u);
     expect(signature["pipe"]).toMatch(/:-$/u);
     expect(signature["missing"]).toBe("gone");
     expect(signature["real.txt"]).toMatch(/^file:/u);
+  });
+
+  it("sees an ignored link retargeted", async () => {
+    const dir = scratchDir("sf-sig-");
+    writeFileSync(join(dir, "a"), "A");
+    writeFileSync(join(dir, "b"), "B");
+    symlinkSync(join(dir, "a"), join(dir, "link"));
+    const before = await signatureOf(dir, ["link"]);
+    rmSync(join(dir, "link"));
+    symlinkSync(join(dir, "b"), join(dir, "link"));
+    expect(changedBetween(before, await signatureOf(dir, ["link"]))).toEqual(["link"]);
   });
 
   it("sees a file turned into a symlink or a FIFO, and a rewrite that keeps size and mtime", async () => {

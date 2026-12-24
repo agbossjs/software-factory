@@ -42,8 +42,11 @@ export class RunDelegatedSessionAction implements ActionHandler<RunDelegatedSess
     const result = await this.runner.run({
       cli: assignment.delegatedCli,
       model: assignment.model,
+      isolation: assignment.isolation,
       task: input.task.task,
       worktreePath: input.worktree.worktreePath,
+      gitDir: input.worktree.gitDir,
+      metadataDigest: input.worktree.metadataDigest,
       policy: {
         subPath: normalizeSubPath(input.task.target.subPath),
         allowedPaths: this.context.allowedPaths,

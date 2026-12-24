@@ -1,5 +1,5 @@
 import { dirname, join } from "node:path";
-import { DelegatedCliKind } from "../../src/config/factory-config.js";
+import { DelegatedCliKind, IsolationMode } from "../../src/config/factory-config.js";
 import { AgbossCliService } from "../../src/services/agboss-cli/agboss-cli.service.js";
 import {
   DelegatedCliSessionRunner,
@@ -8,7 +8,9 @@ import {
 import { GitWorktreeService } from "../../src/services/git/git-worktree.service.js";
 import { FileHeavySlotStore } from "../../src/services/heavy-slot/file-heavy-slot.store.js";
 import { HeavySlotService } from "../../src/services/heavy-slot/heavy-slot.service.js";
+import { FactoryProfileService } from "../../src/services/profile/factory-profile.service.js";
 import { fakeCli, type FakeStep } from "./fake-cli.js";
+import { harnessProfile } from "./harness-profile.js";
 import { scratchDir, type RepoFixture } from "./git-fixture.js";
 import { MemoryLogger, RealClock, testSettings } from "./settings.js";
 
@@ -23,6 +25,7 @@ export interface CageHarness {
   readonly git: GitWorktreeService;
   readonly logger: MemoryLogger;
   readonly worktreePath: string;
+  readonly gitDir: string;
   readonly cliLog: string;
   readonly pidFile: string;
   run(over?: Partial<DelegatedSessionRequest>): ReturnType<DelegatedCliSessionRunner["run"]>;
@@ -36,6 +39,8 @@ export async function cageHarness(
     readonly cli?: DelegatedCliKind;
     readonly subPath?: string;
     readonly checkExit?: number;
+    /** The profile's isolation; default host-post-check (the fake CLI runs on the host). */
+    readonly isolation?: IsolationMode;
   } = {},
 ): Promise<CageHarness> {
   const cli = options.cli ?? DelegatedCliKind.Claude;
@@ -61,7 +66,9 @@ export async function cageHarness(
       { exit: options.checkExit ?? 0 },
     ],
   });
+  const isolation = options.isolation ?? IsolationMode.HostPostCheck;
   const settings = testSettings({
+    ...harnessProfile(bin, isolation),
     worktreeRoot: repo.worktreeRoot,
     slotsDir: join(dirname(repo.worktreeRoot), "slots"),
     agbossBinary,
@@ -75,8 +82,9 @@ export async function cageHarness(
   const runner = new DelegatedCliSessionRunner(
     git,
     git,
-    new AgbossCliService(settings, clock),
+    new AgbossCliService(settings, new FactoryProfileService(settings), clock),
     slots,
+    new FactoryProfileService(settings),
     clock,
     logger,
     settings,
@@ -86,14 +94,18 @@ export async function cageHarness(
     git,
     logger,
     worktreePath: handle.worktreePath,
+    gitDir: handle.gitDir,
     cliLog,
     pidFile,
     run: (over = {}) =>
       runner.run({
         cli,
         model: "sonnet",
+        isolation,
         task: "Add a feature.",
         worktreePath: handle.worktreePath,
+        gitDir: handle.gitDir,
+        metadataDigest: handle.metadataDigest,
         policy: { subPath, allowedPaths: ["**"], allowCiWorkflowEdits: false },
         limits: LIMITS,
         signal: new AbortController().signal,

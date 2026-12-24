@@ -22,10 +22,10 @@ const PLAIN_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /** `<section>.<subsection>.<variable>` keys allowed for any subsection name. */
-const PLAIN_SUBSECTION_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
-  remote: new Set(["url", "fetch"]),
-  branch: new Set(["remote", "merge"]),
-};
+const PLAIN_SUBSECTION_KEYS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["remote", new Set(["url", "fetch"])],
+  ["branch", new Set(["remote", "merge"])],
+]);
 
 /** Whether git may read the config key `name` (as `git config --list` prints it). */
 export function isPlainGitConfigKey(name: string): boolean {
@@ -34,6 +34,7 @@ export function isPlainGitConfigKey(name: string): boolean {
   const lastDot = name.lastIndexOf(".");
   // a subsection is what stands between the first and the last dot, and it may not be empty
   if (firstDot < 1 || lastDot - firstDot < 2) return false;
-  const variables = PLAIN_SUBSECTION_KEYS[name.slice(0, firstDot)];
+  // a Map: a section named like a prototype property (`constructor`, `__proto__`) is just unknown
+  const variables = PLAIN_SUBSECTION_KEYS.get(name.slice(0, firstDot));
   return variables?.has(name.slice(lastDot + 1)) ?? false;
 }

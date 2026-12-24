@@ -1,15 +1,26 @@
 import { isAbsolute, relative, resolve } from "node:path";
-import { DirtyWorktreeError, InvalidTargetError } from "../../errors/factory-errors.js";
-import { changedBetween } from "../git/git-integrity.js";
-import type { GitWorktreeReadPort, GitWorktreeWritePort } from "../git/git-worktree.ports.js";
+import {
+  BoundaryViolationError,
+  DirtyWorktreeError,
+  InvalidTargetError,
+} from "../../errors/factory-errors.js";
+import { changedBetween, metadataChangeOf, metadataUnchanged } from "../git/git-integrity.js";
+import type {
+  GitWorktreeReadPort,
+  GitWorktreeWritePort,
+  WorktreeRef,
+} from "../git/git-worktree.ports.js";
 import { violations, type BoundaryPolicy } from "../workspace/boundary-policy.js";
 
 /** What the worktree looked like before the session. */
 export interface WorkspaceSnapshot {
-  readonly worktreePath: string;
+  readonly worktree: WorktreeRef;
   readonly head: string;
   readonly metadata: string;
   readonly ignored: Readonly<Record<string, string>>;
+  /** The submodule entries of the index, and of HEAD's tree: path → object id. */
+  readonly gitlinks: Readonly<Record<string, string>>;
+  readonly headGitlinks: Readonly<Record<string, string>>;
 }
 
 export interface BoundaryInspection {
@@ -32,17 +43,42 @@ export class WorkspaceBoundaryGuard {
     private readonly reads: GitWorktreeReadPort,
     private readonly writes: GitWorktreeWritePort,
     private readonly policy: BoundaryPolicy,
+    /** macOS `os-sandbox`: a revert discards (an escaped process may race git's walk). */
+    private readonly discardOnRevert = false,
   ) {}
 
   /** Records HEAD; a worktree that is not clean cannot be told apart from the session's work, so it is refused. */
-  async snapshot(worktreePath: string): Promise<WorkspaceSnapshot> {
-    const dirty = await this.reads.status(worktreePath);
+  async snapshot(worktree: WorktreeRef, recorded?: string): Promise<WorkspaceSnapshot> {
+    // the config is checked (and refused when it names a program) before git is asked anything
+    const metadata = await this.reads.metadataDigest(worktree);
+    // what changed since the worktree was made (an earlier node, the host) is not a baseline: the
+    // worktree goes, by file-system operations only
+    if (recorded !== undefined && !metadataUnchanged(recorded, metadata)) {
+      const refusal = new BoundaryViolationError([
+        `.git (the worktree's git metadata changed since it was made: ${metadataChangeOf(recorded, metadata, worktree.gitDir)})`,
+      ]);
+      try {
+        await this.writes.discardTampered(worktree);
+      } catch (cleanup) {
+        Object.assign(refusal, { cause: cleanup });
+      }
+      throw refusal;
+    }
+    const nested = await this.reads.nestedGitEntries(worktree);
+    if (nested.length > 0) {
+      throw new InvalidTargetError(
+        `the worktree holds a .git entry below its root (${nested.map((entry) => entry.path).join(", ")})`,
+      );
+    }
+    const dirty = await this.reads.status(worktree);
     if (dirty.length > 0) throw new DirtyWorktreeError(dirty.map((entry) => entry.path));
     return {
-      worktreePath,
-      head: await this.reads.head(worktreePath),
-      metadata: await this.reads.metadataDigest(worktreePath),
-      ignored: await this.reads.ignoredSignature(worktreePath),
+      worktree,
+      head: await this.reads.head(worktree),
+      metadata,
+      ignored: await this.reads.ignoredSignature(worktree),
+      gitlinks: await this.reads.gitlinks(worktree),
+      headGitlinks: await this.reads.treeGitlinks(worktree, "HEAD"),
     };
   }
 
@@ -53,34 +89,80 @@ export class WorkspaceBoundaryGuard {
    */
   async inspect(snapshot: WorkspaceSnapshot): Promise<BoundaryInspection> {
     // a config that now names a program is as much a change as any other: the digest refuses it
-    const digest = await this.reads
-      .metadataDigest(snapshot.worktreePath)
-      .catch((error: unknown) => {
-        if (error instanceof InvalidTargetError) return undefined;
-        throw error;
-      });
-    if (digest !== snapshot.metadata) {
+    const digest = await this.reads.metadataDigest(snapshot.worktree).catch((error: unknown) => {
+      if (error instanceof InvalidTargetError) return error;
+      throw error;
+    });
+    if (typeof digest !== "string" || !metadataUnchanged(snapshot.metadata, digest)) {
+      const what =
+        typeof digest === "string"
+          ? metadataChangeOf(snapshot.metadata, digest, snapshot.worktree.gitDir)
+          : digest.message;
       return {
         changed: [".git"],
-        violations: [".git (the worktree's git metadata changed)"],
+        violations: [`.git (the worktree's git metadata changed: ${what})`],
         tampered: true,
       };
     }
-    const status = await this.reads.status(snapshot.worktreePath);
-    const committed = await this.reads.diffNames(snapshot.worktreePath, snapshot.head);
+    // git shows no entry named .git, and git asked about the worktree would enter a nested
+    // repository and honour its config (fsmonitor, hooks): any one stops here, before git runs —
+    // the worktree is lost, its undo removes it without following a link
+    const nested = await this.reads.nestedGitEntries(snapshot.worktree);
+    if (nested.length > 0) {
+      return {
+        changed: nested.map((entry) => entry.path),
+        violations: nested.map((entry) =>
+          entry.unreadable === true
+            ? `${entry.path} (a directory that cannot be read)`
+            : `${entry.path} (a .git ${entry.symlink ? "link" : "entry"} inside the worktree)`,
+        ),
+        tampered: true,
+      };
+    }
+    const status = await this.reads.status(snapshot.worktree);
+    const committed = await this.reads.diffNames(snapshot.worktree, snapshot.head);
     const ignored = changedBetween(
       snapshot.ignored,
-      await this.reads.ignoredSignature(snapshot.worktreePath),
+      await this.reads.ignoredSignature(snapshot.worktree),
     );
     const changed = [
       ...new Set([...status.map((entry) => entry.path), ...committed, ...ignored]),
     ].sort();
-    return { changed, violations: violations(changed, this.policy), tampered: false };
+    // a submodule entry added, repointed or removed — in the index, or committed and the index
+    // reset afterwards (HEAD's tree against the snapshot's): git would enter it later
+    const gitlinks = [
+      ...new Set([
+        ...changedBetween(snapshot.gitlinks, await this.reads.gitlinks(snapshot.worktree)),
+        ...changedBetween(
+          snapshot.headGitlinks,
+          await this.reads.treeGitlinks(snapshot.worktree, "HEAD"),
+        ),
+      ]),
+    ].sort();
+    return {
+      changed: [...new Set([...changed, ...gitlinks])].sort(),
+      violations: [
+        ...violations(changed, this.policy),
+        ...gitlinks.map((path) => `${path} (a submodule entry added, repointed or removed)`),
+      ],
+      tampered: false,
+    };
   }
 
-  /** Puts the worktree back to the snapshot. */
+  /** Removes a worktree whose git metadata cannot be trusted, with no git command. */
+  discard(snapshot: WorkspaceSnapshot): Promise<void> {
+    return this.writes.discardTampered(snapshot.worktree);
+  }
+
+  /**
+   * Puts the worktree back to the snapshot. Under macOS `os-sandbox` it is discarded instead: a process
+   * that escaped `os-sandbox` may still swap a directory for a link while git resets and cleans in
+   * place (git walks by path); the removal is quarantined and sandboxed. Every revert is followed
+   * by a refusal and the execution's undo, so nothing that was kept is lost.
+   */
   revert(snapshot: WorkspaceSnapshot): Promise<void> {
-    return this.writes.revert(snapshot.worktreePath, snapshot.head);
+    if (this.discardOnRevert) return this.writes.discardTampered(snapshot.worktree);
+    return this.writes.revert(snapshot.worktree, snapshot.head);
   }
 }
 

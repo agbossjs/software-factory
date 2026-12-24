@@ -13,5 +13,6 @@ export function assignmentOf(profile: FactoryProfile, role: FactoryRole): NodeAs
     maxTokens: config.maxTokens,
     timeoutSeconds: config.timeoutSeconds,
     stallSeconds: stallSecondsOf(config),
+    isolation: profile.isolation,
   };
 }

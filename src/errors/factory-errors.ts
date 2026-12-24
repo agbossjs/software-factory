@@ -29,6 +29,16 @@ export class InvalidTargetError extends FactoryErrorBase {
   }
 }
 
+/** The execution's worktree is gone: a step that needed it (a retry after its removal) cannot run. */
+export class WorktreeGoneError extends FactoryErrorBase {
+  readonly code = "factory.worktree-gone";
+  constructor(readonly worktreePath: string) {
+    super(
+      `the worktree ${worktreePath} is gone: it was removed after its result was made — if that result was not recorded, the session's work is lost`,
+    );
+  }
+}
+
 /** A path outside what a node may touch. */
 export class PathOutsideJailError extends FactoryErrorBase {
   readonly code = "factory.path-outside-jail";
@@ -132,6 +142,23 @@ export class UnsupportedModeError extends FactoryErrorBase {
   }
 }
 
+/**
+ * The isolation the profile asks for cannot be had on this machine: its sandbox program
+ * (`docker` / `podman`, `bwrap`, `sandbox-exec`) is missing or does not work. The factory never
+ * runs the session with less isolation instead.
+ */
+export class FactorySandboxUnavailableError extends FactoryErrorBase {
+  readonly code = "factory.sandbox-unavailable";
+  constructor(
+    readonly mode: string,
+    readonly reason: string,
+  ) {
+    super(
+      `isolation "${mode}" is not available: ${reason} (the factory does not fall back to less isolation)`,
+    );
+  }
+}
+
 /** A git command that failed. */
 export class GitCommandError extends FactoryErrorBase {
   readonly code = "factory.git-command-failed";
@@ -169,4 +196,5 @@ export const FactoryError = {
   UnsupportedMode: UnsupportedModeError,
   GitCommandFailed: GitCommandError,
   HeavySlotTimeout: HeavySlotTimeoutError,
+  SandboxUnavailable: FactorySandboxUnavailableError,
 } as const;

@@ -12,6 +12,21 @@ export enum DelegatedCliKind {
   Agy = "agy",
 }
 
+/**
+ * Where a delegated session runs, and so what the cage can promise (README "What the cage
+ * guarantees"). `Container` and `OsSandbox` contain the session while it runs; `HostPostCheck`
+ * runs it on the host and only checks the worktree and git metadata afterwards — an explicit
+ * opt-out for local development, never chosen by default and never fallen back to.
+ */
+export enum IsolationMode {
+  /** An OCI container (`docker` / `podman`): only the worktree mounted, egress limited. The default. */
+  Container = "container",
+  /** The OS's own sandbox: `bwrap` on Linux, `sandbox-exec` on macOS. */
+  OsSandbox = "os-sandbox",
+  /** No sandbox: the session runs on the host, the post-run check is all there is. */
+  HostPostCheck = "host-post-check",
+}
+
 /** How the factory spreads parallel work over one repository. */
 export enum ConcurrencyStrategy {
   SerialPerRepo = "serial-per-repo",
@@ -55,6 +70,8 @@ export interface FactoryProfile {
   /** A vendor CLI on a subscription: the vendor's terms are the user's risk, said out loud. */
   readonly acknowledgeVendorTermsRisk: boolean;
   readonly concurrency: ConcurrencyStrategy;
+  /** Where every delegated session of this profile runs; default `IsolationMode.Container`. */
+  readonly isolation: IsolationMode;
   readonly roles: Readonly<Record<FactoryRole, RoleConfig>>;
 }
 

@@ -229,12 +229,16 @@ describe("the delegated-cli cage: what git does not show", () => {
   });
 
   it.each([
-    ["the worktree's .git file", () => ".git"],
-    ["a hook of the repository", (root: string) => join(root, ".git/hooks/post-checkout")],
-    ["the repository's config (fsmonitor, hooksPath)", (root: string) => join(root, ".git/config")],
+    ["the worktree's .git file", () => ".git", undefined],
+    ["a hook of the repository", (root: string) => join(root, ".git/hooks/post-checkout"), "hooks"],
+    [
+      "the repository's config (fsmonitor, hooksPath)",
+      (root: string) => join(root, ".git/config"),
+      "config",
+    ],
   ])(
     "fails closed when a session changes %s, and runs no git command in the worktree after it",
-    async (_name, target) => {
+    async (_name, target, mainPart) => {
       const repo = standaloneRepo();
       const harness = await cageHarness(repo, [
         { write: target(repo.root), content: "[core]\n\tfsmonitor = touch /tmp/pwned\n" },
@@ -246,6 +250,14 @@ describe("the delegated-cli cage: what git does not show", () => {
       expect((error as BoundaryViolationError).digest).toMatchObject({
         terminatedReason: "boundary-violation",
       });
+      // the worktree is discarded by file-system operations, not left for an undo that runs git
+      expect(existsSync(harness.worktreePath)).toBe(false);
+      // a change to the main repository is named, with what the developer must not do
+      if (mainPart !== undefined) {
+        const said = (error as BoundaryViolationError).paths.join(" ");
+        expect(said).toContain(mainPart);
+        expect(said).toContain("do not run git in");
+      }
     },
   );
 });
@@ -477,8 +489,8 @@ describe("the delegated-cli cage: the closed git scope", () => {
   it("refuses a repository whose config names a program (filter, diff, fsmonitor, include)", async () => {
     const repo = standaloneRepo();
     appendFileSync(join(repo.root, ".git/config"), '[filter "x"]\n\tclean = touch /tmp/pwned\n');
-    const harness = await cageHarness(repo, finished);
-    await expect(harness.run()).rejects.toBeInstanceOf(InvalidTargetError);
+    // refused when the worktree is made: its digest is taken then
+    await expect(cageHarness(repo, finished)).rejects.toBeInstanceOf(InvalidTargetError);
   });
 
   it("notices a changed info/attributes", async () => {
@@ -508,7 +520,7 @@ describe("the delegated-cli cage: the closed git scope", () => {
       ]);
       await harness.run();
       await harness.git.preparePatch(
-        harness.worktreePath,
+        { worktreePath: harness.worktreePath, gitDir: harness.gitDir },
         git(harness.worktreePath, "rev-parse", "HEAD").trim(),
       );
       expect(existsSync(marker)).toBe(false);

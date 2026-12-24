@@ -7,7 +7,9 @@ import { AgbossCliService } from "../../src/services/agboss-cli/agboss-cli.servi
 import { GitWorktreeService } from "../../src/services/git/git-worktree.service.js";
 import { ScaffoldOrSeedAgbossTool } from "../../src/tools/scaffold-or-seed-agboss.tool.js";
 import { InspectAgbossProjectTool } from "../../src/tools/inspect-agboss-project.tool.js";
+import { FactoryProfileService } from "../../src/services/profile/factory-profile.service.js";
 import { fakeCli } from "../support/fake-cli.js";
+import { harnessProfile } from "../support/harness-profile.js";
 import { monorepo, scratchDir } from "../support/git-fixture.js";
 import { RealClock, testSettings } from "../support/settings.js";
 
@@ -16,9 +18,13 @@ async function setup() {
   const bin = scratchDir("sf-bin-");
   const log = join(bin, "agboss.log");
   const agboss = fakeCli(bin, "fake-agboss", { steps: [{ emit: "printed" }], log });
-  const settings = testSettings({ worktreeRoot: repo.worktreeRoot, agbossBinary: agboss });
+  const settings = testSettings({
+    worktreeRoot: repo.worktreeRoot,
+    agbossBinary: agboss,
+    ...harnessProfile(bin),
+  });
   const git = new GitWorktreeService(settings);
-  const cli = new AgbossCliService(settings, new RealClock());
+  const cli = new AgbossCliService(settings, new FactoryProfileService(settings), new RealClock());
   await git.addWorktree({ repoPath: repo.root, baseBranch: "main", executionId: "exec-9" });
   const context = {
     subPath: "app-a",

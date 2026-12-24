@@ -28,6 +28,12 @@ export function sanitizedGitEnv(source: NodeJS.ProcessEnv): Record<string, strin
   env["GIT_OPTIONAL_LOCKS"] = "0";
   // a replace ref or a graft would make git show other objects than the ones that are there
   env["GIT_NO_REPLACE_OBJECTS"] = "1";
+  // a partial clone would fetch missing objects from a remote on any read
+  env["GIT_NO_LAZY_FETCH"] = "1";
+  // a bare repository is used only when named (--git-dir), never found in a tree
+  env["GIT_CONFIG_COUNT"] = "1";
+  env["GIT_CONFIG_KEY_0"] = "safe.bareRepository";
+  env["GIT_CONFIG_VALUE_0"] = "explicit";
   env["GIT_GRAFT_FILE"] = "/dev/null";
   return env;
 }
