@@ -62,12 +62,35 @@ export interface ContainerSettings {
   readonly proxyMemory?: string;
 }
 
+/** The settings of `IsolationMode.OsSandbox` (the profile's `osSandbox:` mapping). */
+export interface OsSandboxSettings {
+  /**
+   * macOS only: run under `sandbox-exec` although a process the run starts with `posix_spawn` in a
+   * new session or process group, whose parent exits within one poll (50 ms), is neither followed
+   * nor killed at teardown and may keep running. Without it `os-sandbox` refuses to start on
+   * macOS. Linux (`bwrap`, its own PID namespace) does not need it.
+   */
+  readonly acceptUntrackedSpawnRisk: boolean;
+}
+
 /** The proxy container's memory limit when the profile names none. */
 export const DEFAULT_PROXY_MEMORY = "512m";
 
 /** The proxy's image when the profile names none. */
 export const DEFAULT_PROXY_IMAGE =
   "node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f";
+
+/**
+ * Whether the vendor CLI can be held to a list of tools by its own flags, so that, run on the
+ * host (`IsolationMode.HostPostCheck`), it has no shell and no network tool. `codex` always has its
+ * shell (its `--sandbox` limits writes, not reads) and `agy` has no tools-off flag (agboss#1221):
+ * on the host they are refused, they run only inside `Container` or `OsSandbox`.
+ */
+export const SUPPORTS_HOST_TOOL_RESTRICTION: Readonly<Record<DelegatedCliKind, boolean>> = {
+  [DelegatedCliKind.Claude]: true,
+  [DelegatedCliKind.Codex]: false,
+  [DelegatedCliKind.Agy]: false,
+};
 
 /** How the factory spreads parallel work over one repository. */
 export enum ConcurrencyStrategy {
@@ -116,6 +139,8 @@ export interface FactoryProfile {
   readonly isolation: IsolationMode;
   /** The container's settings; present exactly when `isolation` is `IsolationMode.Container`. */
   readonly container?: ContainerSettings;
+  /** The settings of `IsolationMode.OsSandbox`; present only under it. */
+  readonly osSandbox?: OsSandboxSettings;
   readonly roles: Readonly<Record<FactoryRole, RoleConfig>>;
 }
 

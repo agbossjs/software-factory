@@ -16,13 +16,20 @@ export type RunSandboxCommand = (
   args: readonly string[],
   env: Readonly<Record<string, string>>,
   timeoutMs: number,
+  inheritedFiles?: readonly string[],
 ) => Promise<SandboxCommandResult>;
 
 /** The real runner: a process group of its own, killed at the timeout. */
 export const hostSandboxCommand =
   (clock: Clock): RunSandboxCommand =>
-  (command, args, env, timeoutMs) =>
-    runBounded(command, args, { cwd: "/", env, timeoutMs, clock });
+  (command, args, env, timeoutMs, inheritedFiles) =>
+    runBounded(command, args, {
+      cwd: "/",
+      env,
+      timeoutMs,
+      clock,
+      ...(inheritedFiles === undefined ? {} : { inheritedFiles }),
+    });
 
 /** A sandbox program that runs alongside the session (the model proxy's container client). */
 export interface SandboxProcess {

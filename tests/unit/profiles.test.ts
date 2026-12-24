@@ -217,6 +217,64 @@ describe("the container settings of a profile", () => {
   });
 });
 
+describe("a CLI that cannot be held to a list of tools", () => {
+  it.each(["codex", "agy"])("%s is refused on the host, taken in a sandbox", (cli) => {
+    const profile = {
+      ...withRole("implementer", { mode: "delegated-cli", delegatedCli: cli, model: "default" }),
+      acknowledgeVendorTermsRisk: true,
+    };
+    expect(issuesOf({ ...profile, isolation: "host-post-check", container: undefined })).toContain(
+      `roles.implementer: ${cli} cannot be held to a list of tools on the host; isolation: host-post-check refuses it (use container or os-sandbox)`,
+    );
+    expect(issuesOf({ ...profile, isolation: "os-sandbox", container: undefined })).toEqual([]);
+    expect(issuesOf(profile)).toEqual([]);
+  });
+
+  it("claude is taken on the host", () => {
+    const profile = {
+      ...withRole("implementer", {
+        mode: "delegated-cli",
+        delegatedCli: "claude",
+        model: "sonnet",
+      }),
+      acknowledgeVendorTermsRisk: true,
+      isolation: "host-post-check",
+      container: undefined,
+    };
+    expect(issuesOf(profile)).toEqual([]);
+  });
+});
+
+describe("the OS sandbox settings of a profile", () => {
+  const os = (osSandbox: unknown, isolation = "os-sandbox"): Record<string, unknown> =>
+    base({ isolation, container: undefined, osSandbox });
+
+  it("take the macOS untracked-spawn acknowledgement, off unless said", () => {
+    expect(validateProfile(os({ acceptUntrackedSpawnRisk: true })).osSandbox).toEqual({
+      acceptUntrackedSpawnRisk: true,
+    });
+    expect(validateProfile(os({})).osSandbox).toEqual({ acceptUntrackedSpawnRisk: false });
+    expect(validateProfile(os(undefined)).osSandbox).toBeUndefined();
+  });
+
+  it.each([
+    [
+      { acceptUntrackedSpawnRisk: "yes" },
+      "os-sandbox",
+      "osSandbox.acceptUntrackedSpawnRisk must be true or false",
+    ],
+    [{ trackHarder: true }, "os-sandbox", "osSandbox.trackHarder is not an OS sandbox setting"],
+    ["on", "os-sandbox", "osSandbox must be a mapping"],
+    [
+      { acceptUntrackedSpawnRisk: true },
+      "host-post-check",
+      "osSandbox is only for isolation: os-sandbox",
+    ],
+  ])("refuse %j under %s", (osSandbox, isolation, issue) => {
+    expect(issuesOf(os(osSandbox, isolation))).toContain(issue);
+  });
+});
+
 describe("validateProfile", () => {
   it.each(Object.values(IsolationMode))("takes the isolation %s as written", (isolation) => {
     const container = isolation === IsolationMode.Container ? { image: "x" } : undefined;

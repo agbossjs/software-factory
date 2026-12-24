@@ -19,7 +19,7 @@ function envelopeOf(stdout: string): unknown {
  * `agboss` runs (`npx --no-install agboss`).
  */
 export async function runAgboss(
-  profile: Pick<FactoryProfile, "isolation" | "container">,
+  profile: Pick<FactoryProfile, "isolation" | "container" | "osSandbox">,
   binary: string,
   dir: ProjectDir,
   argv: readonly string[],

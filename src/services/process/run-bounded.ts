@@ -1,4 +1,6 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { closeSync, openSync } from "node:fs";
+import type { Readable } from "node:stream";
 import type { Clock } from "@agboss/core";
 import { ms } from "@agboss/core/units";
 import { isAbsolute } from "node:path";
@@ -20,6 +22,10 @@ export interface BoundedOptions {
   readonly clock: Clock;
   /** Kept of each stream, from its end; default 1 MiB. */
   readonly maxBytes?: number;
+  /** Files opened read-only and handed to the process as fd 3, 4, …. */
+  readonly inheritedFiles?: readonly string[];
+  /** Told the process's pid as soon as it is spawned. */
+  readonly onSpawn?: (pid: number) => void;
 }
 
 const KEPT_KEYS = ["HOME", "LANG", "TMPDIR", "USER", "LOGNAME", "TERM", "SystemRoot"] as const;
@@ -52,12 +58,20 @@ export function runBounded(
 ): Promise<BoundedRun> {
   const max = options.maxBytes ?? 1024 * 1024;
   return new Promise((resolve, reject) => {
-    const child = spawn(command, [...args], {
-      cwd: options.cwd,
-      env: { ...options.env },
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const inherited = (options.inheritedFiles ?? []).map((path) => openSync(path, "r"));
+    const child = ((): ChildProcessByStdio<null, Readable, Readable> => {
+      try {
+        return spawn(command, [...args], {
+          cwd: options.cwd,
+          env: { ...options.env },
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe", ...inherited],
+        }) as ChildProcessByStdio<null, Readable, Readable>;
+      } finally {
+        for (const fd of inherited) closeSync(fd);
+      }
+    })();
+    if (child.pid !== undefined) options.onSpawn?.(child.pid);
     let stdout = "";
     let stderr = "";
     let timedOut = false;

@@ -411,21 +411,27 @@ if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.
     process.stderr.write(`model-proxy: ${error instanceof Error ? error.message : "?"}\n`);
     process.exit(2);
   }
+  const socket = process.env["MODEL_PROXY_SOCKET"];
   const port = Number(process.env["MODEL_PROXY_PORT"] ?? "3128");
+  const host = process.env["MODEL_PROXY_HOST"] ?? "0.0.0.0";
   // the factory holds this process's stdin: when it is gone, so is the proxy
   if (process.env["MODEL_PROXY_EXIT_ON_STDIN_END"] === "1") {
     process.stdin.on("end", () => process.exit(0));
     process.stdin.on("close", () => process.exit(0));
     process.stdin.resume();
   }
-  createModelProxy(settings).listen(port, "0.0.0.0", () => {
+  const server = createModelProxy(settings);
+  const ready = (): void => {
+    const address = server.address();
     log({
       ready: true,
-      listening: port,
+      listening: typeof address === "object" && address !== null ? address.port : socket,
       upstream: settings.upstream,
       routes: settings.routes,
       // with no exact model id the session's alias is resolved by its CLI: any chat model of the vendor
       model: settings.model ?? "any chat model of the vendor (no exact id to pin)",
     });
-  });
+  };
+  if (socket !== undefined && socket !== "") server.listen(socket, ready);
+  else server.listen(port, host, ready);
 }

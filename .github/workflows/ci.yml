@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Actions are pinned by commit SHA. The container job below came with #13; the OS sandbox's (bwrap)
-  # comes with #14.
+  # Actions are pinned by commit SHA. The container job came with #13, the OS sandbox's (bwrap and
+  # macOS) with #14.
   # The factory runs on @agboss/core and checks itself with @agboss/cli at the commit or release
   # .agboss-version.json pins: packed once here, installed by every job below.
   framework:
@@ -107,3 +107,58 @@ jobs:
         env:
           FACTORY_CONTAINER_TESTS: "1"
         run: npx vitest run tests/services/delegated-cli/sandbox/oci-container.integration.test.ts
+
+  # IsolationMode.OsSandbox on Linux for real: bwrap with its own network namespace and the seccomp
+  # filter, probed by a process that tries to break out (os-native-sandbox.test.ts).
+  os-sandbox:
+    name: OS sandbox (bwrap)
+    needs: framework
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packed
+          path: .packed
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - run: npm run install:packed
+      - run: npx --no-install agboss check --sync-only
+      # Ubuntu 24.04 keeps unprivileged user namespaces behind AppArmor: bwrap needs them
+      - run: sudo apt-get install -y --no-install-recommends bubblewrap
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: The OS sandbox's tests, the live ones included
+        env:
+          FACTORY_BWRAP_TESTS: "1"
+        run: npx vitest run tests/services/delegated-cli/sandbox/os-native-sandbox.test.ts
+
+  # IsolationMode.OsSandbox on macOS for real: sandbox-exec, the process tracker, no hard links,
+  # the model proxy in a child of its own, and the factory's sandboxed removals of a worktree.
+  os-sandbox-macos:
+    name: OS sandbox (macOS sandbox-exec)
+    needs: framework
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packed
+          path: .packed
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - run: npm run install:packed
+      - run: npx --no-install agboss check --sync-only
+      - name: The macOS sandbox's tests, the live ones included
+        run: >-
+          npx vitest run
+          tests/services/delegated-cli/sandbox/os-native-sandbox.test.ts
+          tests/services/delegated-cli/sandbox/local-model-proxy.test.ts
+          tests/services/git/remove-tree.test.ts

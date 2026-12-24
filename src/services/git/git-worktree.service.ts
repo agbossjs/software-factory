@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { readdir, readFile, realpath, rm } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { AllowAmbientEffects, Injectable, type InferEnv } from "@agboss/core";
 import { factoryEnv } from "../../environments/factory.env.js";
@@ -18,6 +18,7 @@ import {
   signatureOf,
   type RepositoryDirs,
 } from "./git-integrity.js";
+import { hookSourceDirs } from "../workspace/hook-source-dirs.js";
 import { deleteQuarantine, liveMarkerOf, refuseLive, removeTree } from "./remove-tree.js";
 import { runGit, SAFE_DIFF_FLAGS } from "./run-git.js";
 import { branchOf, worktreePathOf } from "./worktree-path.js";
@@ -264,6 +265,53 @@ export class GitWorktreeService implements GitWorktreeReadPort, GitWorktreeWrite
     // "160000 <oid> <stage>\t<path>"
     const out = await inWorktree(worktree, ["ls-files", "--stage", "-z"]);
     return gitlinksOf(out, /^160000 ([0-9a-f]+) \d+\t(.+)$/su);
+  }
+
+  async linksAmong(
+    worktree: WorktreeRef,
+    paths: readonly string[],
+    refs: readonly string[],
+    options: { readonly hardLinks?: boolean } = {},
+  ): Promise<readonly string[]> {
+    // a file linked twice matters on macOS only: elsewhere a hard link cannot leave the sandbox's
+    // mount (EXDEV), and build tools (cargo, pnpm) make them inside the worktree all the time
+    const hardLinks = options.hardLinks ?? process.platform === "darwin";
+    const wanted = new Set(paths);
+    const found = new Set<string>();
+    const listings = [
+      // "120000 <oid> <stage>\t<path>" and "120000 blob <oid>\t<path>"
+      gitlinksOf(
+        await inWorktree(worktree, ["ls-files", "--stage", "-z"]),
+        /^120000 ([0-9a-f]+) \d+\t(.+)$/su,
+      ),
+      ...(await Promise.all(
+        refs.map(async (ref) =>
+          gitlinksOf(
+            await inWorktree(worktree, ["ls-tree", "-r", "-z", "--full-tree", ref]),
+            /^120000 blob ([0-9a-f]+)\t(.+)$/su,
+          ),
+        ),
+      )),
+    ];
+    for (const listing of listings) {
+      for (const path of Object.keys(listing)) if (wanted.has(path)) found.add(path);
+    }
+    for (const path of wanted) {
+      const stat = await lstat(join(worktree.worktreePath, path)).catch(() => undefined);
+      // a symbolic link, or a file linked twice (a hard link to one outside the worktree would
+      // make a write through the worktree land there)
+      if (
+        stat?.isSymbolicLink() === true ||
+        (hardLinks && stat?.isFile() === true && stat.nlink > 1)
+      ) {
+        found.add(path);
+      }
+    }
+    return [...found].sort();
+  }
+
+  hookSourceDirs(worktree: WorktreeRef): Promise<readonly string[]> {
+    return hookSourceDirs(worktree.worktreePath);
   }
 
   async treeGitlinks(

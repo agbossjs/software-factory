@@ -3,6 +3,7 @@ import { IsolationMode, type FactoryProfile } from "../../../config/factory-conf
 import { FactorySandboxUnavailableError } from "../../../errors/factory-errors.js";
 import { HostPostCheckSandbox } from "./host-post-check-sandbox.js";
 import { OciContainerSandbox } from "./oci-container-sandbox.js";
+import { OsNativeSandbox } from "./os-native-sandbox.js";
 import type { SandboxBackend } from "./sandbox-backend.js";
 import { hostSandboxCommand, type RunSandboxCommand } from "./sandbox-command.js";
 
@@ -19,7 +20,7 @@ export interface SandboxDeps {
  * provide is a `FactorySandboxUnavailableError`, never another mode.
  */
 export function sandboxFor(
-  profile: Pick<FactoryProfile, "isolation" | "container">,
+  profile: Pick<FactoryProfile, "isolation" | "container" | "osSandbox">,
   deps: SandboxDeps,
 ): SandboxBackend {
   const run = deps.run ?? hostSandboxCommand(deps.clock);
@@ -39,9 +40,11 @@ export function sandboxFor(
         source: deps.source,
       });
     case IsolationMode.OsSandbox:
-      throw new FactorySandboxUnavailableError(
-        profile.isolation,
-        "this build has no backend for it yet",
-      );
+      return new OsNativeSandbox({
+        run,
+        clock: deps.clock,
+        source: deps.source,
+        acceptUntrackedSpawnRisk: profile.osSandbox?.acceptUntrackedSpawnRisk === true,
+      });
   }
 }

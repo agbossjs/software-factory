@@ -27,7 +27,7 @@ export interface ProjectRun {
  * had is a `FactorySandboxUnavailableError`, never a host run.
  */
 export async function runProjectCode(
-  profile: Pick<FactoryProfile, "isolation" | "container">,
+  profile: Pick<FactoryProfile, "isolation" | "container" | "osSandbox">,
   run: ProjectRun,
   clock: Clock,
 ): Promise<BoundedRun> {
@@ -52,6 +52,10 @@ export async function runProjectCode(
         env: prepared.launch.env,
         timeoutMs: run.timeoutMs,
         clock,
+        ...(prepared.launch.onSpawn === undefined ? {} : { onSpawn: prepared.launch.onSpawn }),
+        ...(prepared.launch.inheritedFiles === undefined
+          ? {}
+          : { inheritedFiles: prepared.launch.inheritedFiles }),
         ...(run.signal === undefined ? {} : { signal: run.signal }),
       });
     } finally {

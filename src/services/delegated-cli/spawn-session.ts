@@ -1,4 +1,6 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
+import { closeSync, openSync } from "node:fs";
+import type { Readable, Writable } from "node:stream";
 import type { Clock } from "@agboss/core";
 import { ms } from "@agboss/core/units";
 import type { TerminatedReason } from "../../dto/session-digest.dto.js";
@@ -53,12 +55,22 @@ export async function runSession(
   let cancelled = false;
   let stderrTail = "";
 
-  const child = spawn(launch.command, [...launch.args], {
-    cwd: launch.cwd,
-    env: { ...launch.env },
-    detached: true,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  const inherited = (launch.inheritedFiles ?? []).map((path) => openSync(path, "r"));
+  const child = ((): ChildProcessByStdio<Writable, Readable, Readable> => {
+    try {
+      // the three pipes are there whatever follows them: the extra fds only add to the array
+      return spawn(launch.command, [...launch.args], {
+        cwd: launch.cwd,
+        env: { ...launch.env },
+        detached: true,
+        stdio: ["pipe", "pipe", "pipe", ...inherited],
+      }) as ChildProcessByStdio<Writable, Readable, Readable>;
+    } finally {
+      for (const fd of inherited) closeSync(fd);
+    }
+  })();
+
+  if (child.pid !== undefined) launch.onSpawn?.(child.pid);
 
   const kill = (reason: TerminatedReason): void => {
     killedFor ??= reason;

@@ -79,8 +79,13 @@ export class CollectResultAction implements ActionHandler<CollectResultAction> {
     const committed = await this.gitReads.diffNames(worktree, headSha);
     const changed = [...new Set([...status, ...committed])].sort();
     // whatever ran in the worktree since the node ended is not trusted: the boundary is checked again here
-    const outside = violations(changed, policyOf(this.context));
-    if (outside.length > 0) throw new BoundaryViolationError(outside);
+    const named = violations(changed, policyOf(this.context));
+    // a link is never the node's to make, whatever ran it (a session, or the target's code after
+    // it: npm test, agboss check) — on disk, in the index or in a commit since the worktree was made
+    const links = (await this.gitReads.linksAmong(worktree, changed, [headSha, "HEAD"]))
+      .filter((path) => !named.includes(path))
+      .map((path) => `${path} (a symbolic or hard link made or changed)`);
+    if (named.length + links.length > 0) throw new BoundaryViolationError([...named, ...links]);
     const patch = (await this.gitWrites.preparePatch(worktree, headSha)).slice(0, MAX_PATCH_CHARS);
     const check = await this.slots.withSlot(this.context.signal, () =>
       this.agboss.checkJson({ worktreePath, cwd: join(worktreePath, this.context.subPath) }),
